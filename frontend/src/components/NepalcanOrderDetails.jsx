@@ -10,6 +10,13 @@ import { API_URL } from '../config/api';
 import { formatDuration } from '../utils/formatDuration';
 import { formatNepaliDateTime } from '../utils/nepaliDate';
 
+const CITY_CATEGORY_LABELS = {
+  same_city: 'Same City',
+  major_city: 'Major City',
+  third_tier_city: 'Third Tier City',
+  na: 'N/A City',
+};
+
 const STATUS_COLORS = {
   Delivered: 'bg-emerald-100 text-emerald-700',
   Processing: 'bg-blue-100 text-blue-700',
@@ -18,6 +25,9 @@ const STATUS_COLORS = {
   Returned: 'bg-violet-100 text-violet-700',
   Pending: 'bg-slate-100 text-slate-600',
   Hold: 'bg-slate-200 text-slate-700',
+  Returning: 'bg-orange-100 text-orange-700',
+  'Return Processing': 'bg-amber-100 text-amber-700',
+  'Return Delivered': 'bg-violet-100 text-violet-700',
 };
 
 const PROCESS_ICONS = {
@@ -92,6 +102,24 @@ const NepalcanOrderDetails = ({ orderId, onBack }) => {
   const [error, setError] = useState(null);
   const [branchMap, setBranchMap] = useState({});
   const [pricingInfo, setPricingInfo] = useState(null);
+  const [editingNcmId, setEditingNcmId] = useState(false);
+  const [ncmIdInput, setNcmIdInput] = useState('');
+  const [savingNcmId, setSavingNcmId] = useState(false);
+
+  const fetchTracking = async () => {
+    try {
+      setLoading(true);
+      const res = await axios.get(`${API_URL}/nepalcan-orders/tracking/${orderId}`, {
+        headers: { Authorization: `Bearer ${token}` }
+      });
+      setTracking(res.data);
+      setError(null);
+    } catch (err) {
+      setError(err.response?.data?.message || 'Failed to load order details');
+    } finally {
+      setLoading(false);
+    }
+  };
 
   useEffect(() => {
     const fetchZones = async () => {
@@ -110,20 +138,21 @@ const NepalcanOrderDetails = ({ orderId, onBack }) => {
   }, [token]);
 
   useEffect(() => {
-    const fetchTracking = async () => {
-      try {
-        const res = await axios.get(`${API_URL}/nepalcan-orders/tracking/${orderId}`, {
-          headers: { Authorization: `Bearer ${token}` }
-        });
-        setTracking(res.data);
-      } catch (err) {
-        setError(err.response?.data?.message || 'Failed to load order details');
-      } finally {
-        setLoading(false);
-      }
-    };
     fetchTracking();
   }, [orderId, token]);
+
+  const saveManualNcmId = async () => {
+    try {
+      setSavingNcmId(true);
+      await axios.patch(`${API_URL}/nepalcan-orders/follow-ups/${orderId}/manual-ncm-id`, { ncmManualOrderId: ncmIdInput.trim() || null }, { headers: { Authorization: `Bearer ${token}` } });
+      setEditingNcmId(false);
+      await fetchTracking();
+    } catch (err) {
+      alert(err.response?.data?.message || 'Failed to save NCM ID');
+    } finally {
+      setSavingNcmId(false);
+    }
+  };
 
   useEffect(() => {
     if (!tracking?.destinationBranch || !tracking?.shippingType) return;
@@ -188,15 +217,55 @@ const NepalcanOrderDetails = ({ orderId, onBack }) => {
       <div className="bg-gradient-to-br from-red-600 to-red-800 rounded-2xl p-6 lg:p-8 relative overflow-hidden">
         <div className="absolute top-0 right-0 w-64 h-64 bg-white/5 rounded-full -translate-y-32 translate-x-32" />
         <div className="relative z-10">
-          {onBack && (
-            <button
-              onClick={onBack}
-              className="flex items-center gap-2 px-3 py-1.5 bg-white/15 hover:bg-white/25 text-white rounded-lg transition-all text-xs font-bold mb-4"
-            >
-              <ArrowLeft size={14} />
-              Back to Sales
-            </button>
-          )}
+          <div className="flex items-center justify-between gap-3 mb-4">
+            {onBack ? (
+              <button
+                onClick={onBack}
+                className="flex items-center gap-2 px-3 py-1.5 bg-white/15 hover:bg-white/25 text-white rounded-lg transition-all text-xs font-bold"
+              >
+                <ArrowLeft size={14} />
+                Back to Sales
+              </button>
+            ) : <div />}
+            <div className="px-3 py-2 bg-white/10 rounded-lg text-left max-w-sm">
+              <p className="text-[10px] font-bold uppercase tracking-wider text-red-100 mb-1">External Logistics</p>
+              <div className="space-y-0.5 text-[11px] text-white">
+                <p><span className="text-red-100/80">Sync NCM ID:</span> <span className="font-bold">{tracking.ncmOrderId || '-'}</span></p>
+                <p><span className="text-red-100/80">Manual NCM ID:</span> <span className="font-bold">{tracking.ncmManualOrderId || '-'}</span></p>
+                {tracking.nclOrderId && <p><span className="text-red-100/80">NCL ID:</span> <span className="font-bold">{tracking.nclOrderId}</span></p>}
+                {(tracking.ncmOriginBranch || tracking.ncmDestinationBranch) && (
+                  <p><span className="text-red-100/80">Route:</span> <span className="font-bold">{tracking.ncmOriginBranch || '?'} → {tracking.ncmDestinationBranch || '?'}</span></p>
+                )}
+                {tracking.ncmWeight && <p><span className="text-red-100/80">Weight:</span> <span className="font-bold">{tracking.ncmWeight}</span></p>}
+                {tracking.cityCategory && <p><span className="text-red-100/80">City:</span> <span className="font-bold">{CITY_CATEGORY_LABELS[tracking.cityCategory] || tracking.cityCategory}</span></p>}
+                <p><span className="text-red-100/80">Status:</span> <span className="font-bold">{tracking.ncmPortalStatus || (tracking.ncmPortalSyncedAt ? 'Synced' : (tracking.orderStatus === 'Processing' ? 'Pending sync' : 'Not synced'))}</span></p>
+                {tracking.ncmPriceChangeLogs?.length > 0 && (
+                  <div className="pt-1 border-t border-white/10 mt-1">
+                    <p className="text-red-100/80">Price Change Logs:</p>
+                    {tracking.ncmPriceChangeLogs.slice(0, 2).map((log, i) => (
+                      <p key={i} className="font-semibold leading-snug">{typeof log === 'string' ? log : log?.text || JSON.stringify(log)}</p>
+                    ))}
+                    {tracking.ncmPriceChangeLogs.length > 2 && <p className="text-red-100/80">+{tracking.ncmPriceChangeLogs.length - 2} more</p>}
+                  </div>
+                )}
+                <div className="pt-2 mt-2 border-t border-white/10">
+                  {editingNcmId ? (
+                    <div className="space-y-2">
+                      <input value={ncmIdInput} onChange={(e) => setNcmIdInput(e.target.value)} className="w-full px-2 py-1.5 rounded-md text-slate-900 text-xs" placeholder="Manual NCM ID" />
+                      <div className="flex gap-2">
+                        <button onClick={saveManualNcmId} disabled={savingNcmId} className="px-2 py-1 rounded-md bg-white text-red-700 text-[10px] font-bold disabled:opacity-50">{savingNcmId ? 'Saving...' : 'Save & Sync'}</button>
+                        <button onClick={() => setEditingNcmId(false)} disabled={savingNcmId} className="px-2 py-1 rounded-md bg-white/10 text-white text-[10px] font-bold">Cancel</button>
+                      </div>
+                    </div>
+                  ) : (
+                    <button onClick={() => { setNcmIdInput(tracking.ncmManualOrderId || ''); setEditingNcmId(true); }} className="px-2 py-1 rounded-md bg-white/15 hover:bg-white/25 text-white text-[10px] font-bold">
+                      {tracking.ncmManualOrderId ? 'Edit Manual NCM ID' : 'Add Manual NCM ID'}
+                    </button>
+                  )}
+                </div>
+              </div>
+            </div>
+          </div>
           <div className="flex flex-col sm:flex-row sm:items-end justify-between gap-3">
             <div>
               <div className="flex items-center gap-3 mb-1 flex-wrap">
@@ -204,6 +273,11 @@ const NepalcanOrderDetails = ({ orderId, onBack }) => {
                 <span className={`px-2.5 py-1 rounded-lg text-xs font-bold ${statusClass}`}>
                   {tracking.orderStatus}
                 </span>
+                {tracking.isRTV && (
+                  <span className="px-2.5 py-1 rounded-lg text-xs font-bold bg-orange-100 text-orange-700">
+                    RTV
+                  </span>
+                )}
                 {latestProcess && (
                   <span className="px-2.5 py-1 rounded-lg text-xs font-bold bg-white/20 text-white">
                     {latestProcess.process}
@@ -212,6 +286,35 @@ const NepalcanOrderDetails = ({ orderId, onBack }) => {
               </div>
               {tracking.orderRefId && (
                 <p className="text-red-200 text-xs font-semibold">Ref: {tracking.orderRefId}</p>
+              )}
+              {(tracking.ncmOrderId || tracking.nclOrderId || (tracking.ncmWeight || tracking.weight != null && tracking.weight !== '') || tracking.ncmOriginBranch || tracking.ncmDestinationBranch) && (
+                <div className="flex items-center gap-2 mt-1 flex-wrap">
+                  {tracking.ncmOrderId && (
+                    <span className="px-2 py-0.5 rounded-md text-[10px] font-bold bg-white/15 text-white">
+                      NCM: {tracking.ncmOrderId}
+                    </span>
+                  )}
+                  {tracking.nclOrderId && (
+                    <span className="px-2 py-0.5 rounded-md text-[10px] font-bold bg-white/15 text-white">
+                      NCL: {tracking.nclOrderId}
+                    </span>
+                  )}
+                  {(tracking.ncmOriginBranch || tracking.ncmDestinationBranch) && (
+                    <span className="px-2 py-0.5 rounded-md text-[10px] font-bold bg-white/15 text-white">
+                      Route: {tracking.ncmOriginBranch || '?'} → {tracking.ncmDestinationBranch || '?'}
+                    </span>
+                  )}
+                  {(tracking.ncmWeight || (tracking.weight != null && tracking.weight !== '')) && (
+                    <span className="px-2 py-0.5 rounded-md text-[10px] font-bold bg-white/15 text-white">
+                      Weight: {tracking.ncmWeight || tracking.weight}
+                    </span>
+                  )}
+                  {tracking.cityCategory && (
+                    <span className="px-2 py-0.5 rounded-md text-[10px] font-bold bg-white/15 text-white">
+                      City: {CITY_CATEGORY_LABELS[tracking.cityCategory] || tracking.cityCategory}
+                    </span>
+                  )}
+                </div>
               )}
               {latestProcess && (
                 <p className="text-red-100 text-xs mt-1">{latestProcess.description}</p>
@@ -491,6 +594,8 @@ const NepalcanOrderDetails = ({ orderId, onBack }) => {
           <div className="space-y-1">
             <InfoRow label="Order ID" value={tracking.orderId} />
             <InfoRow label="Order Ref ID" value={tracking.orderRefId} />
+            {tracking.ncmOrderId && <InfoRow label="NCM Order ID" value={tracking.ncmOrderId} />}
+            {tracking.nclOrderId && <InfoRow label="NCL Order ID" value={tracking.nclOrderId} />}
             <InfoRow label="Source" value={tracking.source} />
             <InfoRow label="Platform" value={tracking.platform} />
             <InfoRow label="Origin Branch" value={branchLabel(tracking.originBranch, branchMap, tracking.originBranchName)} />
@@ -557,6 +662,55 @@ const NepalcanOrderDetails = ({ orderId, onBack }) => {
                 </div>
               </div>
             ))}
+          </div>
+        </Section>
+      )}
+
+      {(tracking.ncmPortalSyncedAt || tracking.ncmPortalStatus || tracking.ncmPriceChangeLogs?.length > 0 || tracking.ncmRedirectLogs?.length > 0 || tracking.ncmStatusTimeline?.length > 0) && (
+        <Section icon={Truck} title="NCM Portal Logistics" badge={tracking.ncmPortalSyncedAt ? <span className="text-[10px] font-bold text-slate-400">Synced {formatNepaliDateTime(tracking.ncmPortalSyncedAt)}</span> : null}>
+          <div className="space-y-4">
+            {(tracking.ncmOriginBranch || tracking.ncmDestinationBranch || tracking.ncmWeight || tracking.ncmDeliveryCharge || tracking.ncmDeliveryType || tracking.ncmPortalStatus) && (
+              <div className="space-y-1">
+                <InfoRow label="Route" value={(tracking.ncmOriginBranch || tracking.ncmDestinationBranch) ? `${tracking.ncmOriginBranch || '?'} → ${tracking.ncmDestinationBranch || '?'}` : '-'} />
+                <InfoRow label="NCM Portal Status" value={tracking.ncmPortalStatus} />
+                <InfoRow label="NCM Weight" value={tracking.ncmWeight} />
+                <InfoRow label="NCM Delivery Charge" value={tracking.ncmDeliveryCharge} />
+                <InfoRow label="NCM Delivery Type" value={tracking.ncmDeliveryType} />
+              </div>
+            )}
+            {tracking.ncmPriceChangeLogs?.length > 0 && (
+              <div>
+                <p className="text-[10px] font-bold uppercase tracking-widest text-slate-400 mb-2">Price Change Logs</p>
+                <div className="space-y-2">
+                  {tracking.ncmPriceChangeLogs.map((log, i) => (
+                    <div key={i} className="text-xs text-slate-700 bg-slate-50 rounded-xl p-3">{typeof log === 'string' ? log : log?.text || JSON.stringify(log)}</div>
+                  ))}
+                </div>
+              </div>
+            )}
+            {tracking.ncmRedirectLogs?.length > 0 && (
+              <div>
+                <p className="text-[10px] font-bold uppercase tracking-widest text-slate-400 mb-2">Redirect Logs</p>
+                <div className="space-y-2">
+                  {tracking.ncmRedirectLogs.map((log, i) => (
+                    <div key={i} className="text-xs text-slate-700 bg-slate-50 rounded-xl p-3">{typeof log === 'string' ? log : log?.text || JSON.stringify(log)}</div>
+                  ))}
+                </div>
+              </div>
+            )}
+            {tracking.ncmStatusTimeline?.length > 0 && (
+              <div>
+                <p className="text-[10px] font-bold uppercase tracking-widest text-slate-400 mb-2">NCM Status Timeline</p>
+                <div className="space-y-2">
+                  {tracking.ncmStatusTimeline.map((item, i) => (
+                    <div key={i} className="flex items-center justify-between gap-2 text-xs bg-slate-50 rounded-xl p-3">
+                      <span className="font-semibold text-slate-700">{item?.status || '-'}</span>
+                      <span className="text-slate-400">{item?.at || ''}</span>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            )}
           </div>
         </Section>
       )}

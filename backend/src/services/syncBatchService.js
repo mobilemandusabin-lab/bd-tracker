@@ -7,6 +7,7 @@ const {
 } = require('./nepalcanOrderSyncService');
 const { loginToNepalcan, getDefaultSyncUser } = require('./nepalcanAuthService');
 const { fetchOrderDetail, normalizeOrderDetail } = require('./nepalcanOrderDetailService');
+const { classifyAndGetDetails, loadGroups } = require('./cityCategoryService');
 const {
   extractVendors, getTotalCount, fetchVendorServiceBranches
 } = require('./nepalcanVendorSyncService');
@@ -182,25 +183,62 @@ const processDetailsBatch = async (job) => {
   const needsFetch = batch.filter(o => !o.detailData && !o.detailFetchedAt);
   const ops = [];
   let successful = 0, failed = 0;
+  const groups = needsFetch.length ? await loadGroups().catch(() => []) : [];
 
   if (needsFetch.length > 0) {
+    // Load NCM route fields for mismatch detection
+    const ncmRows = await NepalcanOrder.find({ _id: { $in: needsFetch.map(o => o._id) } })
+      .select('_id ncmOriginBranch ncmDestinationBranch').lean();
+    const ncmById = new Map(ncmRows.map(r => [String(r._id), r]));
+
     for (let i = 0; i < needsFetch.length; i += DETAILS_CONCURRENCY) {
       const chunk = needsFetch.slice(i, i + DETAILS_CONCURRENCY);
       const settled = await Promise.allSettled(chunk.map(async (order) => {
         const raw = await fetchOrderDetail(order.nepalcanId);
         return { order, detail: normalizeOrderDetail(raw) };
       }));
-      settled.forEach((result, index) => {
+      for (let index = 0; index < settled.length; index++) {
+        const result = settled[index];
         const o = chunk[index];
         if (result.status === 'fulfilled') {
-          ops.push({ updateOne: { filter: { _id: o._id }, update: { $set: { detailData: result.value.detail, detailFetchedAt: new Date() } } } });
+          const detail = result.value.detail;
+          const ncm = ncmById.get(String(o._id)) || {};
+          let classification = { cityCategory: 'na', ncmRouteMismatch: false, ncmRouteMismatchDetails: null };
+          try {
+            classification = await classifyAndGetDetails({
+              originBranch: detail.originBranch,
+              originBranchName: detail.originBranchName,
+              destinationBranch: detail.destinationBranch,
+              destinationBranchName: detail.destinationBranchName,
+              ncmOriginBranch: ncm.ncmOriginBranch,
+              ncmDestinationBranch: ncm.ncmDestinationBranch,
+            }, { groups });
+          } catch (_) {}
+          ops.push({
+            updateOne: {
+              filter: { _id: o._id },
+              update: {
+                $set: {
+                  detailData: detail,
+                  detailFetchedAt: new Date(),
+                  originBranch: detail.originBranch ?? null,
+                  originBranchName: detail.originBranchName ?? null,
+                  destinationBranch: detail.destinationBranch ?? null,
+                  destinationBranchName: detail.destinationBranchName ?? null,
+                  cityCategory: classification.cityCategory,
+                  ncmRouteMismatch: classification.ncmRouteMismatch,
+                  ncmRouteMismatchDetails: classification.ncmRouteMismatchDetails
+                }
+              }
+            }
+          });
           successful++;
         } else {
           ops.push({ updateOne: { filter: { _id: o._id }, update: { $set: { detailFetchedAt: new Date() } } } });
           failed++;
           pushError(job, o?.orderId, result.reason?.message);
         }
-      });
+      }
     }
   }
   // Count already-done orders as successful so totals are accurate

@@ -5,7 +5,7 @@ import { logout } from '../store/authSlice';
 import {
   LayoutDashboard, Users, UserCheck, ClipboardList, BarChart3, LogOut,
   ShieldCheck, Settings, Menu, X, Target, MessageSquare,
-  ShoppingBag, Cog, Store, Package, ChevronRight, Puzzle, Activity, Award, DollarSign, FileText, Camera, History, Calendar
+  ShoppingBag, Cog, Store, Package, ChevronRight, Puzzle, Activity, Award, DollarSign, FileText, Camera, History, Calendar, AlertTriangle
 } from 'lucide-react';
 import { cn } from '../utils/cn';
 import { NotificationProvider } from '../components/NotificationPoller';
@@ -137,6 +137,9 @@ const Layout = () => {
           : []),
         ...(hasPermission('extension.admin') || hasPermission('extension.view')
           ? [{ to: '/operations-analytics', icon: Activity, label: 'Operations Analytics' }]
+          : []),
+        ...(hasPermission('followup_operations.view')
+          ? [{ to: '/follow-up-operations', icon: AlertTriangle, label: 'Follow Up Operations' }]
           : []),
         ...(hasPermission('extension.view')
           ? [{ to: '/extension', icon: Puzzle, label: 'Chrome Extension' }]

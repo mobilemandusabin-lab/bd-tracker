@@ -25,7 +25,10 @@ const STATUS_COLORS = {
   'Shipped': '#f59e0b',
   'Delivered': '#10b981',
   'Cancelled': '#ef4444',
-  'Returned': '#8b5cf6'
+  'Returned': '#8b5cf6',
+  'Returning': '#f97316',
+  'Return Processing': '#d97706',
+  'Return Delivered': '#7c3aed'
 };
 
 const NepalcanSalesPage = () => {
@@ -268,7 +271,7 @@ const NepalcanSalesPage = () => {
     };
   }, [summary]);
 
-  const STATUS_TAB_ORDER = ['Pending', 'Hold', 'Processing', 'Confirmed', 'Shipped', 'Delivered', 'Cancelled', 'Returned'];
+  const STATUS_TAB_ORDER = ['Pending', 'Hold', 'Processing', 'Confirmed', 'Shipped', 'Delivered', 'Cancelled', 'Returned', 'Returning', 'Return Processing', 'Return Delivered'];
   const statusTabs = useMemo(() => {
     const known = STATUS_TAB_ORDER
       .filter(status => (statusCounts[status] || 0) > 0)

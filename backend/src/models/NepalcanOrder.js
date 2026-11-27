@@ -4,7 +4,7 @@ const statusHistorySchema = new mongoose.Schema({
   status: {
     type: String,
     required: true,
-    enum: ['Pending', 'Hold', 'Processing', 'Shipped', 'Delivered', 'Cancelled', 'Returned']
+    enum: ['Pending', 'Hold', 'Processing', 'Shipped', 'Delivered', 'Cancelled', 'Returned', 'Returning', 'Return Processing', 'Return Delivered']
   },
   timestamp: {
     type: Date,
@@ -35,6 +35,67 @@ const nepalcanOrderSchema = new mongoose.Schema({
     unique: true,
     sparse: true
   },
+  // External logistics IDs from Commerce API (processing orders)
+  // NCM = externalNonHeavyLogisticsId, NCL = externalLogisticsOrderId
+  ncmOrderId: {
+    type: String,
+    default: null
+  },
+  nclOrderId: {
+    type: String,
+    default: null
+  },
+  // Manually added NCM ID (takes precedence for portal sync). Commerce-synced ID remains read-only.
+  ncmManualOrderId: {
+    type: String,
+    default: null
+  },
+  ncmIdChangeLogs: [{
+    field: { type: String },
+    oldValue: { type: String, default: null },
+    newValue: { type: String, default: null },
+    changedBy: { type: mongoose.Schema.Types.ObjectId, ref: 'User', default: null },
+    changedByName: { type: String, default: null },
+    changedAt: { type: Date, default: Date.now }
+  }],
+  // NCM portal logistics data (synced from portal.nepalcanmove.com for Processing orders only)
+  ncmOriginBranch: { type: String, default: null },
+  ncmDestinationBranch: { type: String, default: null },
+  ncmWeight: { type: String, default: null },
+  ncmDeliveryCharge: { type: String, default: null },
+  ncmDeliveryType: { type: String, default: null },
+  ncmPortalStatus: { type: String, default: null },
+  ncmPriceChangeLogs: [{ type: mongoose.Schema.Types.Mixed }],
+  ncmRedirectLogs: [{ type: mongoose.Schema.Types.Mixed }],
+  ncmStatusTimeline: [{ type: mongoose.Schema.Types.Mixed }],
+  ncmPortalSyncedAt: { type: Date, default: null },
+  // Weight/price issue tracking
+  ourWeight: { type: String, default: null },
+  ourWeightKg: { type: Number, default: null },
+  ncmWeightKg: { type: Number, default: null },
+  weightMismatch: { type: Boolean, default: false },
+  weightIssueResolved: { type: Boolean, default: false },
+  weightResolutionNote: { type: String, default: null },
+  weightResolvedBy: { type: mongoose.Schema.Types.ObjectId, ref: 'User', default: null },
+  weightResolvedByName: { type: String, default: null },
+  weightResolvedAt: { type: Date, default: null },
+  priceIssueResolved: { type: Boolean, default: false },
+  priceResolutionNote: { type: String, default: null },
+  priceResolvedBy: { type: mongoose.Schema.Types.ObjectId, ref: 'User', default: null },
+  priceResolvedByName: { type: String, default: null },
+  priceResolvedAt: { type: Date, default: null },
+  // Nepalcan sync (Commerce) route - source of truth for city classification
+  originBranch: { type: String, default: null },
+  originBranchName: { type: String, default: null },
+  destinationBranch: { type: String, default: null },
+  destinationBranchName: { type: String, default: null },
+  cityCategory: {
+    type: String,
+    enum: ['same_city', 'major_city', 'third_tier_city', 'na'],
+    default: null
+  },
+  ncmRouteMismatch: { type: Boolean, default: false },
+  ncmRouteMismatchDetails: { type: mongoose.Schema.Types.Mixed, default: null },
   customer: {
     type: String,
     required: true
@@ -59,9 +120,15 @@ const nepalcanOrderSchema = new mongoose.Schema({
     type: String,
     // 'Confirmed' appears in Nepalcan API responses and is treated as Processing.
     // It is kept in the enum so existing DB rows don't fail validation on read.
-    enum: ['Pending', 'Hold', 'Processing', 'Confirmed', 'Shipped', 'Delivered', 'Cancelled', 'Returned'],
+    enum: ['Pending', 'Hold', 'Processing', 'Confirmed', 'Shipped', 'Delivered', 'Cancelled', 'Returned', 'Returning', 'Return Processing', 'Return Delivered'],
     default: 'Pending'
   },
+  isRTV: { type: Boolean, default: false },
+  externalDeliveryEvent: { type: String, default: null },
+  externalDeliveryCharge: { type: Number, default: null },
+  externalCodCollected: { type: mongoose.Schema.Types.Mixed, default: null },
+  externalPriceChanged: { type: Boolean, default: false },
+  lastStatusChangedAt: { type: Date, default: null },
   paymentStatus: {
     type: String
   },

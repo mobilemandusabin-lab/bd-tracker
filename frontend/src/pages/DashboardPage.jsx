@@ -96,6 +96,7 @@ const DashboardPage = () => {
   const [showSyncLog, setShowSyncLog] = useState(false);
   const [syncLogs, setSyncLogs] = useState([]);
   const [loadingLogs, setLoadingLogs] = useState(false);
+  const [syncIssuePopup, setSyncIssuePopup] = useState(null);
   const syncingRef = useRef(false);
 
   useEffect(() => { syncingRef.current = syncing; }, [syncing]);
@@ -191,13 +192,24 @@ const DashboardPage = () => {
               { headers: { Authorization: `Bearer ${token}` } }
             );
             const st = fin.data?.status;
-            setSyncResult({ success: st === 'completed', status: st });
+            const result = { success: st === 'completed', status: st, ...fin.data };
+            setSyncResult(result);
             if (fin.data?.jobId) setSyncJob(fin.data);
+            const failedTasks = Object.entries(result.tasks || {}).filter(([, t]) => t?.ran && t?.success === false);
+            if (st !== 'completed' || result.errorMessage || failedTasks.length > 0) {
+              setSyncIssuePopup({
+                title: 'Sync completed with issues',
+                message: result.errorMessage || `Status: ${st || 'unknown'}`,
+                details: failedTasks.map(([k, t]) => `${k}: ${t.errorMessage || t.message || 'failed'}`)
+              });
+            }
           } catch { setSyncResult({ success: true, status: 'completed' }); }
         }
       }, 3000);
     } catch (err) {
-      setSyncResult({ success: false, errorMessage: err.response?.data?.message || err.message });
+      const msg = err.response?.data?.message || err.message;
+      setSyncResult({ success: false, errorMessage: msg });
+      setSyncIssuePopup({ title: 'Sync failed', message: msg, details: [] });
       setSyncing(false);
     }
   };
@@ -431,6 +443,32 @@ const DashboardPage = () => {
           </div>
         )}
       </div>
+
+      {syncIssuePopup && (
+        <div className="fixed inset-0 z-[80] flex items-center justify-center bg-slate-900/50 p-4" onClick={() => setSyncIssuePopup(null)}>
+          <div className="bg-white rounded-2xl shadow-2xl w-full max-w-lg border border-red-100 overflow-hidden" onClick={(e) => e.stopPropagation()}>
+            <div className="px-5 py-4 border-b border-red-100 bg-red-50 flex items-center justify-between">
+              <div className="flex items-center gap-2">
+                <XCircle size={18} className="text-red-600" />
+                <h3 className="text-sm font-bold text-red-900">{syncIssuePopup.title || 'Sync issue'}</h3>
+              </div>
+              <button onClick={() => setSyncIssuePopup(null)} className="p-1.5 rounded-lg hover:bg-red-100 text-red-500"><XCircle size={16} /></button>
+            </div>
+            <div className="p-5 space-y-3">
+              <p className="text-sm text-slate-700">{syncIssuePopup.message}</p>
+              {Array.isArray(syncIssuePopup.details) && syncIssuePopup.details.length > 0 && (
+                <div className="bg-slate-50 border border-slate-200 rounded-xl p-3 space-y-1">
+                  {syncIssuePopup.details.map((d, i) => <p key={i} className="text-xs text-slate-600">{d}</p>)}
+                </div>
+              )}
+              <p className="text-[11px] text-slate-400">If NCM order IDs are missing in BD Tracker, run sync again after fixing the issue; delta sync now also patches missing external IDs/RTV flags.</p>
+            </div>
+            <div className="px-5 py-4 border-t border-slate-100 flex justify-end">
+              <button onClick={() => setSyncIssuePopup(null)} className="px-4 py-2 rounded-xl bg-red-600 text-white text-xs font-bold hover:bg-red-700">Close</button>
+            </div>
+          </div>
+        </div>
+      )}
 
       {/* Summary Cards */}
       <div className="grid grid-cols-2 lg:grid-cols-3 gap-3 lg:gap-5">

@@ -487,10 +487,44 @@ exports.getSyncLogs = async (req, res) => {
 exports.getOrderTracking = async (req, res) => {
   try {
     const { orderId } = req.params;
-    const order = await NepalcanOrder.findOne({ orderId });
+    let order = await NepalcanOrder.findOne({ orderId });
 
     if (!order) {
       return res.status(404).json({ message: 'Order not found' });
+    }
+
+    // Promote external logistics IDs from stored payloads when top-level fields are missing.
+    const promotedNcm = order.ncmOrderId
+      || order.rawData?.externalNonHeavyLogisticsId
+      || order.detailData?.externalNonHeavyLogisticsId
+      || order.trackingData?.externalNonHeavyLogisticsId
+      || null;
+    const promotedNcl = order.nclOrderId
+      || order.rawData?.externalLogisticsOrderId
+      || order.detailData?.externalLogisticsOrderId
+      || order.trackingData?.externalLogisticsOrderId
+      || null;
+    const promoteSet = {};
+    if (!order.ncmOrderId && promotedNcm) promoteSet.ncmOrderId = String(promotedNcm).trim();
+    if (!order.nclOrderId && promotedNcl) promoteSet.nclOrderId = String(promotedNcl).trim();
+    if (Object.keys(promoteSet).length) {
+      await NepalcanOrder.updateOne({ _id: order._id }, { $set: promoteSet });
+      order = await NepalcanOrder.findOne({ orderId });
+    }
+
+    // Auto-sync NCM portal logistics for Processing orders with external IDs only.
+    // Never sync Delivered orders. Failures must not break the tracking response.
+    const hasExternalId = Boolean(order.ncmManualOrderId || order.ncmOrderId || order.nclOrderId);
+    const ncmStaleMs = 60 * 60 * 1000;
+    const ncmIsStale = !order.ncmPortalSyncedAt || (Date.now() - new Date(order.ncmPortalSyncedAt).getTime() > ncmStaleMs);
+    if (order.orderStatus === 'Processing' && hasExternalId && ncmIsStale) {
+      try {
+        const { syncOrderFromPortal } = require('../services/ncmPortalService');
+        await syncOrderFromPortal(order);
+        order = await NepalcanOrder.findOne({ orderId });
+      } catch (err) {
+        console.error(`[NCM Portal AutoSync] ${order.orderId}:`, err.message);
+      }
     }
 
     let detailData = order.detailData;
@@ -506,10 +540,94 @@ exports.getOrderTracking = async (req, res) => {
     const items = normalizeItems(
       base.items?.length ? base.items : order.rawData?.items || []
     );
+    const ncmOrderId = order.ncmOrderId
+      ?? base.ncmOrderId
+      ?? base.externalNonHeavyLogisticsId
+      ?? order.rawData?.externalNonHeavyLogisticsId
+      ?? order.trackingData?.externalNonHeavyLogisticsId
+      ?? null;
+    const nclOrderId = order.nclOrderId
+      ?? base.nclOrderId
+      ?? base.externalLogisticsOrderId
+      ?? order.rawData?.externalLogisticsOrderId
+      ?? order.trackingData?.externalLogisticsOrderId
+      ?? null;
+    const ncmManualOrderId = order.ncmManualOrderId ?? null;
+
+    // Nepalcan sync route (source of truth) - promote from detailData/base if missing on order
+    const originBranch = order.originBranch ?? base.originBranch ?? null;
+    const originBranchName = order.originBranchName ?? base.originBranchName ?? null;
+    const destinationBranch = order.destinationBranch ?? base.destinationBranch ?? null;
+    const destinationBranchName = order.destinationBranchName ?? base.destinationBranchName ?? null;
+    let cityCategory = order.cityCategory ?? null;
+    let ncmRouteMismatch = Boolean(order.ncmRouteMismatch);
+    let ncmRouteMismatchDetails = order.ncmRouteMismatchDetails ?? null;
+    const shouldClassify = (originBranch || originBranchName || destinationBranch || destinationBranchName);
+    if (shouldClassify) {
+      try {
+        const { classifyAndGetDetails } = require('../services/cityCategoryService');
+        const classification = await classifyAndGetDetails({
+          originBranch, originBranchName, destinationBranch, destinationBranchName,
+          ncmOriginBranch: order.ncmOriginBranch ?? base.ncmOriginBranch ?? null,
+          ncmDestinationBranch: order.ncmDestinationBranch ?? base.ncmDestinationBranch ?? null,
+        });
+        cityCategory = classification.cityCategory;
+        ncmRouteMismatch = classification.ncmRouteMismatch;
+        ncmRouteMismatchDetails = classification.ncmRouteMismatchDetails;
+        const setClass = {};
+        if (order.originBranch !== originBranch) setClass.originBranch = originBranch;
+        if (order.originBranchName !== originBranchName) setClass.originBranchName = originBranchName;
+        if (order.destinationBranch !== destinationBranch) setClass.destinationBranch = destinationBranch;
+        if (order.destinationBranchName !== destinationBranchName) setClass.destinationBranchName = destinationBranchName;
+        if (order.cityCategory !== cityCategory) setClass.cityCategory = cityCategory;
+        if (Boolean(order.ncmRouteMismatch) !== ncmRouteMismatch) setClass.ncmRouteMismatch = ncmRouteMismatch;
+        if (JSON.stringify(order.ncmRouteMismatchDetails) !== JSON.stringify(ncmRouteMismatchDetails)) setClass.ncmRouteMismatchDetails = ncmRouteMismatchDetails;
+        if (Object.keys(setClass).length) await NepalcanOrder.updateOne({ _id: order._id }, { $set: setClass });
+      } catch (_) {}
+    }
+
     const response = {
       ...base,
       items,
       orderId: order.orderId,
+      ncmOrderId: ncmOrderId ? String(ncmOrderId).trim() : null,
+      ncmManualOrderId: ncmManualOrderId ? String(ncmManualOrderId).trim() : null,
+      ncmEffectiveOrderId: (ncmManualOrderId || ncmOrderId) ? String(ncmManualOrderId || ncmOrderId).trim() : null,
+      nclOrderId: nclOrderId ? String(nclOrderId).trim() : null,
+      ncmOriginBranch: order.ncmOriginBranch ?? base.ncmOriginBranch ?? null,
+      ncmDestinationBranch: order.ncmDestinationBranch ?? base.ncmDestinationBranch ?? null,
+      ncmWeight: order.ncmWeight ?? base.ncmWeight ?? null,
+      ncmDeliveryCharge: order.ncmDeliveryCharge ?? base.ncmDeliveryCharge ?? null,
+      ncmDeliveryType: order.ncmDeliveryType ?? base.ncmDeliveryType ?? null,
+      ncmPortalStatus: order.ncmPortalStatus ?? base.ncmPortalStatus ?? null,
+      ncmPriceChangeLogs: order.ncmPriceChangeLogs ?? base.ncmPriceChangeLogs ?? [],
+      ncmRedirectLogs: order.ncmRedirectLogs ?? base.ncmRedirectLogs ?? [],
+      ncmStatusTimeline: order.ncmStatusTimeline ?? base.ncmStatusTimeline ?? [],
+      ncmPortalSyncedAt: order.ncmPortalSyncedAt ?? base.ncmPortalSyncedAt ?? null,
+      ourWeight: order.ourWeight ?? base.ourWeight ?? null,
+      weightMismatch: Boolean(order.weightMismatch),
+      weightIssueResolved: Boolean(order.weightIssueResolved),
+      weightResolutionNote: order.weightResolutionNote ?? null,
+      weightResolvedByName: order.weightResolvedByName ?? null,
+      weightResolvedAt: order.weightResolvedAt ?? null,
+      priceIssueResolved: Boolean(order.priceIssueResolved),
+      priceResolutionNote: order.priceResolutionNote ?? null,
+      priceResolvedByName: order.priceResolvedByName ?? null,
+      priceResolvedAt: order.priceResolvedAt ?? null,
+      ncmIdChangeLogs: Array.isArray(order.ncmIdChangeLogs) ? order.ncmIdChangeLogs.slice(-20).reverse() : [],
+      originBranch,
+      originBranchName,
+      destinationBranch,
+      destinationBranchName,
+      cityCategory: cityCategory || 'na',
+      ncmRouteMismatch,
+      ncmRouteMismatchDetails,
+      isRTV: Boolean(order.isRTV ?? base.isRTV ?? false),
+      externalDeliveryEvent: order.externalDeliveryEvent ?? base.externalDeliveryEvent ?? null,
+      externalDeliveryCharge: order.externalDeliveryCharge ?? base.externalDeliveryCharge ?? null,
+      externalCodCollected: order.externalCodCollected ?? base.externalCodCollected ?? null,
+      externalPriceChanged: Boolean(order.externalPriceChanged ?? base.externalPriceChanged ?? false),
+      lastStatusChangedAt: order.lastStatusChangedAt ?? base.lastStatusChangedAt ?? null,
       orderStatus: order.orderStatus || base.orderStatus,
       paymentStatus: order.paymentStatus ?? base.paymentStatus,
       paymentMethod: order.paymentMethod ?? base.paymentMethod,
@@ -1591,6 +1709,256 @@ exports.recalculateRevenue = async (req, res) => {
     });
   } catch (err) {
     console.error('[Recalc Revenue] Error:', err);
+    res.status(500).json({ status: 'fail', message: err.message });
+  }
+};
+
+exports.syncExternalLogistics = async (req, res) => {
+  try {
+    const { syncProcessingOrdersFromPortal, syncOrderFromPortal } = require('../services/ncmPortalService');
+    const { orderId } = req.body || {};
+
+    if (orderId) {
+      const order = await NepalcanOrder.findOne({ orderId }).select('_id orderId orderStatus ncmOrderId nclOrderId originBranch originBranchName destinationBranch destinationBranchName ncmOriginBranch ncmDestinationBranch');
+      if (!order) return res.status(404).json({ status: 'fail', message: 'Order not found' });
+      if (order.orderStatus === 'Delivered') {
+        return res.status(400).json({ status: 'fail', message: 'Delivered orders are not synced from NCM portal' });
+      }
+      if (order.orderStatus !== 'Processing') {
+        return res.status(400).json({ status: 'fail', message: 'Only Processing orders are synced from NCM portal' });
+      }
+      if (!order.ncmOrderId && !order.nclOrderId) {
+        return res.status(400).json({ status: 'fail', message: 'Order has no external logistics ID' });
+      }
+      const result = await syncOrderFromPortal(order);
+      return res.json({ status: 'success', data: result });
+    }
+
+    const limit = Math.min(Math.max(parseInt(req.body?.limit, 10) || 50, 1), 200);
+    const delayMs = Math.min(Math.max(parseInt(req.body?.delayMs, 10) || 500, 0), 5000);
+    const result = await syncProcessingOrdersFromPortal({ limit, delayMs });
+    res.json({ status: 'success', data: result });
+  } catch (err) {
+    console.error('[NCM Portal Sync] Error:', err);
+    res.status(500).json({ status: 'fail', message: err.message });
+  }
+};
+
+exports.getFollowUpOperations = async (req, res) => {
+  try {
+    const page = Math.max(parseInt(req.query.page, 10) || 1, 1);
+    const limit = Math.min(Math.max(parseInt(req.query.limit, 10) || 50, 1), 200);
+    const skip = (page - 1) * limit;
+    const tab = ['orders', 'returning', 'weight', 'price'].includes(req.query.tab) ? req.query.tab : 'orders';
+    const issueStatus = ['active', 'solved', 'over2kg'].includes(req.query.issueStatus) ? req.query.issueStatus : 'active';
+
+    const returningBase = {
+      $or: [
+        { isRTV: true },
+        { 'rawData.isRTV': true },
+        { 'detailData.isRTV': true },
+        { orderStatus: { $in: ['Returning', 'Return Processing', 'Return Delivered'] } }
+      ]
+    };
+    const ordersBase = {
+      orderStatus: 'Processing',
+      $nor: [
+        { isRTV: true },
+        { 'rawData.isRTV': true },
+        { 'detailData.isRTV': true },
+        { orderStatus: { $in: ['Returning', 'Return Processing', 'Return Delivered'] } }
+      ]
+    };
+    const weightOver2kgBase = {
+      weightMismatch: true,
+      weightIssueResolved: { $ne: true },
+      $or: [{ ourWeightKg: { $gt: 2 } }, { ncmWeightKg: { $gt: 2 } }]
+    };
+    const weightBase = issueStatus === 'solved'
+      ? { weightMismatch: true, weightIssueResolved: true }
+      : issueStatus === 'over2kg'
+        ? weightOver2kgBase
+        : { weightMismatch: true, weightIssueResolved: { $ne: true } };
+    const priceBase = issueStatus === 'solved'
+      ? { 'ncmPriceChangeLogs.0': { $exists: true }, priceIssueResolved: true }
+      : { 'ncmPriceChangeLogs.0': { $exists: true }, priceIssueResolved: { $ne: true } };
+
+    let baseFilter;
+    if (tab === 'returning') baseFilter = returningBase;
+    else if (tab === 'weight') baseFilter = weightBase;
+    else if (tab === 'price') baseFilter = priceBase;
+    else baseFilter = ordersBase;
+
+    const filter = { ...baseFilter };
+    if (req.query.mismatchOnly === 'true') filter.ncmRouteMismatch = true;
+    if (req.query.cityCategory) filter.cityCategory = req.query.cityCategory;
+    if (req.query.search && String(req.query.search).trim()) {
+      const rx = new RegExp(String(req.query.search).trim().replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'i');
+      filter.$and = [...(filter.$and || []), {
+        $or: [
+          { orderId: rx },
+          { ncmOrderId: rx },
+          { ncmManualOrderId: rx },
+          { nclOrderId: rx },
+          { customer: rx },
+          { vendor: rx },
+          { 'rawData.phone': rx },
+          { 'rawData.customerPhone': rx },
+          { 'rawData.mobile': rx },
+          { 'rawData.shippingAddress.phone': rx },
+          { 'rawData.billingAddress.phone': rx },
+          { 'detailData.phone': rx },
+          { 'detailData.customerPhone': rx },
+          { 'detailData.mobile': rx },
+          { 'detailData.shippingAddress.phone': rx },
+          { 'detailData.billingAddress.phone': rx },
+          { 'trackingData.phone': rx },
+          { 'trackingData.customerPhone': rx }
+        ]
+      }];
+    }
+
+    const selectFields = 'orderId orderStatus vendor customer totalAmount createdAt ncmOrderId ncmManualOrderId nclOrderId originBranch originBranchName destinationBranch destinationBranchName ncmOriginBranch ncmDestinationBranch cityCategory ncmRouteMismatch ncmRouteMismatchDetails ncmPortalStatus ncmPortalSyncedAt lastSyncedAt isRTV externalDeliveryEvent ncmWeight ourWeight ourWeightKg ncmWeightKg weightMismatch weightIssueResolved weightResolutionNote weightResolvedByName weightResolvedAt ncmPriceChangeLogs priceIssueResolved priceResolutionNote priceResolvedByName priceResolvedAt ncmIdChangeLogs';
+
+    const weightOver2kgCountBase = {
+      weightMismatch: true,
+      weightIssueResolved: { $ne: true },
+      $or: [{ ourWeightKg: { $gt: 2 } }, { ncmWeightKg: { $gt: 2 } }]
+    };
+
+    const [orders, total, countsAgg, ordersTabCount, returningTabCount, weightActiveCount, weightSolvedCount, weightOver2kgCount, priceActiveCount, priceSolvedCount] = await Promise.all([
+      NepalcanOrder.find(filter)
+        .select(selectFields)
+        .sort(tab === 'weight' || tab === 'price' ? { ncmPortalSyncedAt: -1, createdAt: -1 } : { createdAt: 1, _id: 1 })
+        .skip(skip)
+        .limit(limit)
+        .lean(),
+      NepalcanOrder.countDocuments(filter),
+      NepalcanOrder.aggregate([
+        { $match: baseFilter },
+        { $group: { _id: { $ifNull: ['$cityCategory', 'na'] }, count: { $sum: 1 } } }
+      ]),
+      NepalcanOrder.countDocuments(ordersBase),
+      NepalcanOrder.countDocuments(returningBase),
+      NepalcanOrder.countDocuments({ weightMismatch: true, weightIssueResolved: { $ne: true } }),
+      NepalcanOrder.countDocuments({ weightMismatch: true, weightIssueResolved: true }),
+      NepalcanOrder.countDocuments(weightOver2kgCountBase),
+      NepalcanOrder.countDocuments({ 'ncmPriceChangeLogs.0': { $exists: true }, priceIssueResolved: { $ne: true } }),
+      NepalcanOrder.countDocuments({ 'ncmPriceChangeLogs.0': { $exists: true }, priceIssueResolved: true })
+    ]);
+
+    const cityCounts = { all: 0, same_city: 0, major_city: 0, third_tier_city: 0, na: 0 };
+    for (const row of countsAgg) {
+      const key = row._id || 'na';
+      if (cityCounts[key] !== undefined) cityCounts[key] = row.count;
+      cityCounts.all += row.count;
+    }
+
+    res.json({
+      status: 'success',
+      data: {
+        orders,
+        cityCounts,
+        tabCounts: {
+          orders: ordersTabCount,
+          returning: returningTabCount,
+          weight: weightActiveCount,
+          weightSolved: weightSolvedCount,
+          weightOver2kg: weightOver2kgCount,
+          price: priceActiveCount,
+          priceSolved: priceSolvedCount
+        },
+        tab,
+        issueStatus,
+        pagination: { total, page, limit, totalPages: Math.ceil(total / limit) }
+      }
+    });
+  } catch (err) {
+    console.error('[FollowUp Operations] Error:', err);
+    res.status(500).json({ status: 'fail', message: err.message });
+  }
+};
+
+exports.setManualNcmOrderId = async (req, res) => {
+  try {
+    const { orderId } = req.params;
+    const { ncmManualOrderId } = req.body || {};
+    const NepalcanOrder = require('../models/NepalcanOrder');
+    const { syncOrderFromPortal } = require('../services/ncmPortalService');
+
+    const order = await NepalcanOrder.findOne({ orderId });
+    if (!order) return res.status(404).json({ status: 'fail', message: 'Order not found' });
+
+    const newValue = ncmManualOrderId == null || String(ncmManualOrderId).trim() === '' ? null : String(ncmManualOrderId).trim();
+    const oldValue = order.ncmManualOrderId || null;
+    if (oldValue === newValue) {
+      return res.json({ status: 'success', message: 'No change', data: { order } });
+    }
+
+    order.ncmIdChangeLogs = order.ncmIdChangeLogs || [];
+    order.ncmIdChangeLogs.push({
+      field: 'ncmManualOrderId',
+      oldValue,
+      newValue,
+      changedBy: req.user?._id || null,
+      changedByName: req.user?.name || req.user?.email || 'Unknown',
+      changedAt: new Date()
+    });
+    order.ncmManualOrderId = newValue;
+    await order.save();
+
+    let syncResult = null;
+    if (newValue) {
+      try {
+        syncResult = await syncOrderFromPortal(order.toObject(), { force: true, allowedStatuses: ['Pending', 'Hold', 'Processing', 'Shipped', 'Delivered', 'Cancelled', 'Returned', 'Returning', 'Return Processing', 'Return Delivered'] });
+      } catch (syncErr) {
+        syncResult = { error: syncErr.message };
+      }
+    }
+
+    const updated = await NepalcanOrder.findOne({ orderId }).lean();
+    res.json({ status: 'success', data: { order: updated, syncResult } });
+  } catch (err) {
+    console.error('[Set Manual NCM ID] Error:', err);
+    res.status(500).json({ status: 'fail', message: err.message });
+  }
+};
+
+exports.resolveFollowUpIssue = async (req, res) => {
+  try {
+    const { orderId } = req.params;
+    const { type, note } = req.body || {};
+    if (!['weight', 'price'].includes(type)) {
+      return res.status(400).json({ status: 'fail', message: 'type must be weight or price' });
+    }
+    if (!note || !String(note).trim()) {
+      return res.status(400).json({ status: 'fail', message: 'Resolution note is required' });
+    }
+
+    const NepalcanOrder = require('../models/NepalcanOrder');
+    const order = await NepalcanOrder.findOne({ orderId });
+    if (!order) return res.status(404).json({ status: 'fail', message: 'Order not found' });
+
+    const now = new Date();
+    const userId = req.user?._id || null;
+    const userName = req.user?.name || req.user?.email || 'Unknown';
+    if (type === 'weight') {
+      order.weightIssueResolved = true;
+      order.weightResolutionNote = String(note).trim();
+      order.weightResolvedBy = userId;
+      order.weightResolvedByName = userName;
+      order.weightResolvedAt = now;
+    } else {
+      order.priceIssueResolved = true;
+      order.priceResolutionNote = String(note).trim();
+      order.priceResolvedBy = userId;
+      order.priceResolvedByName = userName;
+      order.priceResolvedAt = now;
+    }
+    await order.save();
+    res.json({ status: 'success', data: { order } });
+  } catch (err) {
+    console.error('[Resolve FollowUp Issue] Error:', err);
     res.status(500).json({ status: 'fail', message: err.message });
   }
 };

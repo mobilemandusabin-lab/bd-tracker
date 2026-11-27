@@ -157,6 +157,12 @@ const PERMISSION_GROUPS = [
       { key: 'finance.update', label: 'Update Finance' },
       { key: 'finance.delete', label: 'Delete Finance' },
     ]
+  },
+  {
+    label: 'Follow Up Operations',
+    permissions: [
+      { key: 'followup_operations.view', label: 'View Follow Up Operations' },
+    ]
   }
 ];
 

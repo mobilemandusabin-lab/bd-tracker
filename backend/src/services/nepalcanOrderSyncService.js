@@ -5,13 +5,14 @@ const axios = require('axios');
 const { loginToNepalcan, getDefaultSyncUser } = require('./nepalcanAuthService');
 const { lifecycleFields, mergeStatusHistory, processingDurationHours, statusDateExpression, trackingEvents } = require('../utils/orderLifecycle');
 const { applyOrderChanges } = require('./nepalcanOrderStatsService');
+const { fetchOrderDetail, normalizeOrderDetail } = require('./nepalcanOrderDetailService');
 const {
   ORDERS_API_URL, buildOrderRequestParams, isLastOrderPage, parseOrderResponse
 } = require('./nepalcanOrderWindow');
 
 const LOGISTICS_API = 'https://can-logistic-prod-84pie.ondigitalocean.app/api/public/marketplace-tracker';
 
-const STATUS_RANK = ['Pending', 'Hold', 'Processing', 'Shipped', 'Delivered', 'Cancelled', 'Returned'];
+const STATUS_RANK = ['Pending', 'Hold', 'Processing', 'Shipped', 'Delivered', 'Cancelled', 'Returned', 'Returning', 'Return Processing', 'Return Delivered'];
 const TRACKING_STATUS_MAP = {
   'returned': 'Returned',
   'delivered': 'Delivered',
@@ -23,9 +24,100 @@ const TRACKING_STATUS_MAP = {
 // ponytail: explicit return set — initiated/declined are keepers (still Delivered), not returns
 const RETURNED_PROCESSES = new Set(['returned', 'return processing', 'return delivered', 'return in progress', 'return dispatched']);
 const RETURN_KEEPER_PROCESSES = new Set(['return initiated', 'return declined']);
+const RETURN_TERMINAL_PROCESSES = new Set(['return delivered', 'rtv delivered', 'returned to vendor', 'return complete', 'return completed']);
 const normProcess = (s) => typeof s === 'string' ? s.trim().toLowerCase() : '';
 const isReturnProcess = (s) => RETURNED_PROCESSES.has(normProcess(s));
 const isReturnKeeper = (s) => RETURN_KEEPER_PROCESSES.has(normProcess(s));
+const isReturnTerminalProcess = (s) => RETURN_TERMINAL_PROCESSES.has(normProcess(s));
+
+const deriveReturnFlowStatus = ({ isRTV, commerceStatus, externalDeliveryEvent, trackingData, ncmPortalStatus, ncmStatusTimeline }) => {
+  if (!isRTV) return null;
+  const normEvent = normProcess(externalDeliveryEvent);
+  const timeline = Array.isArray(ncmStatusTimeline) ? ncmStatusTimeline : [];
+  const timelineStatuses = timeline.map(t => normProcess(t?.status || t?.text || ''));
+  const portal = normProcess(ncmPortalStatus);
+  const trackingEventsNorm = (trackingEvents(trackingData) || []).map(e => normProcess(e?.status));
+  const all = [normEvent, portal, ...timelineStatuses, ...trackingEventsNorm].filter(Boolean);
+
+  const hasTerminalReturn = all.some(s => isReturnTerminalProcess(s) || s === 'return delivered');
+  if (commerceStatus === 'Delivered' || hasTerminalReturn) return 'Return Delivered';
+
+  const hasReturnProcessing = all.some(s => s.includes('return processing') || s.includes('return in progress') || s.includes('return initiated') || s.includes('sent to vendor') || s.includes('returned to vendor'));
+  if (hasReturnProcessing) return 'Return Processing';
+
+  const hasReturning = all.some(s => s.includes('return') || s.includes('rtv') || s === 'returned_to_warehouse' || s === 'returned to warehouse');
+  if (hasReturning || normEvent === 'returned_to_warehouse' || normEvent.includes('return')) return 'Returning';
+
+  // isRTV true but no explicit return event yet - keep as Returning as per user rule for RTV signal
+  return 'Returning';
+};
+
+const normalizeWeightKg = (value) => {
+  if (value == null) return null;
+  const str = String(value).toLowerCase().replace(/,/g, '').trim();
+  const m = str.match(/(\d+(?:\.\d+)?)/);
+  if (!m) return null;
+  const num = parseFloat(m[1]);
+  if (Number.isNaN(num)) return null;
+  if (str.includes('kg')) return num;
+  if (str.includes('gm') || str.includes('gram') || /\bg\b/.test(str)) return num / 1000;
+  return num;
+};
+
+const computeOurWeight = (orderData, detailData) => {
+  const items = (Array.isArray(detailData?.items) && detailData.items.length ? detailData.items : null)
+    || (Array.isArray(orderData?.items) && orderData.items.length ? orderData.items : []);
+  let total = 0;
+  let found = false;
+  for (const item of items) {
+    const w = item?.product?.weight ?? item?.weight ?? item?.productWeight;
+    const qty = Number(item?.quantity ?? item?.qty ?? 1);
+    const num = typeof w === 'string' ? parseFloat(w) : Number(w);
+    if (!Number.isNaN(num) && num > 0) {
+      total += num * (Number.isNaN(qty) ? 1 : qty);
+      found = true;
+    }
+  }
+  if (found) return `${Number(total.toFixed(3))} kg`;
+  const top = detailData?.weight ?? orderData?.weight;
+  if (top == null || String(top).trim() === '') return null;
+  return String(top);
+};
+
+const DETAIL_ENRICH_FIELDS = ['isRTV', 'externalNonHeavyLogisticsId', 'externalLogisticsOrderId', 'externalDeliveryEvent', 'externalDeliveryCharge', 'externalCodCollected', 'externalPriceChanged', 'lastStatusChangedAt', 'externalDeliveryStatus'];
+const mergeDetailIntoOrderData = (orderData, detail) => {
+  if (!detail || typeof detail !== 'object') return orderData;
+  const merged = { ...orderData };
+  for (const f of DETAIL_ENRICH_FIELDS) {
+    if (detail[f] !== undefined) merged[f] = detail[f];
+  }
+  if (!merged.items?.length && Array.isArray(detail.items)) merged.items = detail.items;
+  return merged;
+};
+
+const batchFetchDetails = async (orderDataList, concurrency = 5) => {
+  const map = new Map();
+  const queue = [...orderDataList];
+  const workers = Array.from({ length: Math.min(concurrency, queue.length) }, async () => {
+    while (queue.length) {
+      const od = queue.shift();
+      if (!od) continue;
+      const nepalcanId = od._id || od.nepalcanId;
+      const orderId = od.orderId || od._id;
+      if (!nepalcanId) continue;
+      try {
+        const raw = await fetchOrderDetail(nepalcanId);
+        const normalized = normalizeOrderDetail(raw);
+        map.set(orderId, normalized);
+      } catch (err) {
+        // non-fatal - keep list data
+      }
+    }
+  });
+  await Promise.all(workers);
+  return map;
+};
+
 // ponytail: collapse commerce/tracking variants to enum-safe status; keepers stay Delivered
 const normalizeReturnStatus = (raw, fallback = 'Pending') => {
   if (isReturnProcess(raw)) return 'Returned';
@@ -189,7 +281,7 @@ const fetchApiOrders = async (authToken) => {
   };
 };
 
-const buildOrderUpdate = (orderData, trackingData, existingOrder) => {
+const buildOrderUpdate = (orderData, trackingData, existingOrder, detailData = null) => {
   const orderId = orderData.orderId || orderData._id;
   const hasTracking = Boolean(trackingData && (
     trackingData.marketplaceProcesses?.length > 0 ||
@@ -218,6 +310,34 @@ const buildOrderUpdate = (orderData, trackingData, existingOrder) => {
     newStatus = resolved.status;
     statusSource = resolved.source;
   }
+
+  // RTV / return-flow override from Commerce signals
+  const isRTV = Boolean(
+    orderData.isRTV ??
+    orderData.isRtv ??
+    existingOrder?.isRTV ??
+    existingOrder?.rawData?.isRTV ??
+    existingOrder?.detailData?.isRTV ??
+    false
+  );
+  const externalDeliveryEvent = orderData.externalDeliveryEvent ?? existingOrder?.externalDeliveryEvent ?? existingOrder?.rawData?.externalDeliveryEvent ?? null;
+  const externalDeliveryCharge = orderData.externalDeliveryCharge ?? existingOrder?.externalDeliveryCharge ?? null;
+  const externalCodCollected = orderData.externalCodCollected ?? existingOrder?.externalCodCollected ?? null;
+  const externalPriceChanged = typeof orderData.externalPriceChanged === 'boolean' ? orderData.externalPriceChanged : (existingOrder?.externalPriceChanged ?? false);
+  const lastStatusChangedAt = orderData.lastStatusChangedAt ? new Date(orderData.lastStatusChangedAt) : (existingOrder?.lastStatusChangedAt ?? null);
+
+  const returnFlowStatus = deriveReturnFlowStatus({
+    isRTV,
+    commerceStatus,
+    externalDeliveryEvent,
+    trackingData,
+    ncmPortalStatus: existingOrder?.ncmPortalStatus ?? null,
+    ncmStatusTimeline: existingOrder?.ncmStatusTimeline ?? []
+  });
+  if (returnFlowStatus) {
+    newStatus = returnFlowStatus;
+    statusSource = 'commerce_api';
+  }
   const apiUpdatedAt = orderData.updatedAt ? new Date(orderData.updatedAt) : new Date();
   const now = new Date();
   const statusChanged = !existingOrder || existingOrder.orderStatus !== newStatus;
@@ -237,6 +357,11 @@ const buildOrderUpdate = (orderData, trackingData, existingOrder) => {
   const timeline = mergeStatusHistory(existingOrder?.statusHistory || [], observedTimeline);
   const lifecycle = lifecycleFields({ ...existingOrder, statusHistory: timeline, trackingData });
   const durationHours = processingDurationHours(timeline);
+  const ncmOrderId = orderData.externalNonHeavyLogisticsId != null && String(orderData.externalNonHeavyLogisticsId).trim() !== ''
+    ? String(orderData.externalNonHeavyLogisticsId).trim() : null;
+  const nclOrderId = orderData.externalLogisticsOrderId != null && String(orderData.externalLogisticsOrderId).trim() !== ''
+    ? String(orderData.externalLogisticsOrderId).trim() : null;
+  const ourWeight = computeOurWeight(orderData, detailData) || computeOurWeight(existingOrder?.rawData, existingOrder?.detailData) || existingOrder?.ourWeight || null;
 
   if (existingOrder) {
     // ponytail: API is truth for contact fields too — renames/payment changes must not freeze at insert
@@ -249,6 +374,16 @@ const buildOrderUpdate = (orderData, trackingData, existingOrder) => {
       source: orderData.source ?? existingOrder.source,
       totalAmount: orderData.totalAmount ?? existingOrder.totalAmount,
       shippingAmount: orderData.shippingAmount ?? existingOrder.shippingAmount,
+      ncmOrderId,
+      nclOrderId,
+      isRTV,
+      externalDeliveryEvent,
+      externalDeliveryCharge,
+      externalCodCollected,
+      externalPriceChanged,
+      lastStatusChangedAt,
+      ourWeight: ourWeight ?? existingOrder.ourWeight ?? null,
+      ourWeightKg: normalizeWeightKg(ourWeight ?? existingOrder.ourWeight ?? null),
       processingDurationHours: durationHours };
 
     if (statusChanged || hasTracking) {
@@ -269,6 +404,15 @@ const buildOrderUpdate = (orderData, trackingData, existingOrder) => {
     if (orderData.orderStatus !== undefined) setFields['rawData.orderStatus'] = orderData.orderStatus;
     if (orderData.paymentStatus !== undefined) setFields['rawData.paymentStatus'] = orderData.paymentStatus;
     if (orderData.updatedAt !== undefined) setFields['rawData.updatedAt'] = orderData.updatedAt;
+    if (orderData.externalNonHeavyLogisticsId !== undefined) setFields['rawData.externalNonHeavyLogisticsId'] = orderData.externalNonHeavyLogisticsId;
+    if (orderData.externalLogisticsOrderId !== undefined) setFields['rawData.externalLogisticsOrderId'] = orderData.externalLogisticsOrderId;
+    if (orderData.isRTV !== undefined) setFields['rawData.isRTV'] = orderData.isRTV;
+    if (orderData.externalDeliveryEvent !== undefined) setFields['rawData.externalDeliveryEvent'] = orderData.externalDeliveryEvent;
+    if (orderData.externalDeliveryCharge !== undefined) setFields['rawData.externalDeliveryCharge'] = orderData.externalDeliveryCharge;
+    if (orderData.externalCodCollected !== undefined) setFields['rawData.externalCodCollected'] = orderData.externalCodCollected;
+    if (orderData.externalPriceChanged !== undefined) setFields['rawData.externalPriceChanged'] = orderData.externalPriceChanged;
+    if (orderData.lastStatusChangedAt !== undefined) setFields['rawData.lastStatusChangedAt'] = orderData.lastStatusChangedAt;
+    if (detailData) setFields.detailData = detailData;
 
     const priceChanges = [];
     const newTotal = orderData.totalAmount || 0;
@@ -294,6 +438,8 @@ const buildOrderUpdate = (orderData, trackingData, existingOrder) => {
   const doc = {
     orderId,
     nepalcanId: orderData._id,
+    ncmOrderId,
+    nclOrderId,
     customer: orderData.customer || 'Unknown',
     vendor: orderData.vendor,
     orderStatus: newStatus,
@@ -311,8 +457,17 @@ const buildOrderUpdate = (orderData, trackingData, existingOrder) => {
     deliveredAt: lifecycle.deliveredAt,
     cancelledAt: lifecycle.cancelledAt,
     returnedAt: lifecycle.returnedAt,
+    isRTV,
+    externalDeliveryEvent,
+    externalDeliveryCharge,
+    externalCodCollected,
+    externalPriceChanged,
+    lastStatusChangedAt,
+    ourWeight: ourWeight ?? null,
+    ourWeightKg: normalizeWeightKg(ourWeight),
     processingDurationHours: durationHours,
     rawData: orderData,
+    detailData: detailData || undefined,
     priceHistory: [],
     lastSyncedAt: now
   };
@@ -324,8 +479,9 @@ const buildOrderUpdate = (orderData, trackingData, existingOrder) => {
   return { filter: { orderId }, update: { $setOnInsert: doc }, isNew: true, nextState: doc };
 };
 
-const syncNepalcanOrders = async (token = null) => {
+const syncNepalcanOrders = async (token = null, options = {}) => {
   const startTime = Date.now();
+  const forceAll = Boolean(options.forceAll);
   let errorMessage = null;
   let apiResponse = null;
   let newCount = 0, updatedCount = 0, skippedCount = 0;
@@ -362,7 +518,7 @@ const syncNepalcanOrders = async (token = null) => {
 
     // Load existing DB orders into map for O(1) delta comparison
     const existingOrders = await NepalcanOrder.find({})
-      .select('orderId apiUpdatedAt orderStatus customer vendor totalAmount shippingAmount paymentStatus deliveredAt priceHistory')
+      .select('orderId apiUpdatedAt orderStatus customer vendor totalAmount shippingAmount paymentStatus deliveredAt priceHistory ncmOrderId nclOrderId isRTV externalDeliveryEvent')
       .lean();
     const existingMap = new Map(existingOrders.map(o => [o.orderId, o]));
 
@@ -384,7 +540,15 @@ const syncNepalcanOrders = async (token = null) => {
       const stored = existing.apiUpdatedAt;
       const storedTimestamp = stored && typeof stored.getTime === 'function' ? stored.getTime() : 0;
 
-      if (apiTimestamp > 0 && storedTimestamp > 0 && apiTimestamp === storedTimestamp) {
+      if (!forceAll && apiTimestamp > 0 && storedTimestamp > 0 && apiTimestamp === storedTimestamp) {
+        const apiNcm = orderData.externalNonHeavyLogisticsId != null && String(orderData.externalNonHeavyLogisticsId).trim() !== '' ? String(orderData.externalNonHeavyLogisticsId).trim() : null;
+        const apiNcl = orderData.externalLogisticsOrderId != null && String(orderData.externalLogisticsOrderId).trim() !== '' ? String(orderData.externalLogisticsOrderId).trim() : null;
+        const missingExternalIds = (apiNcm && !existing.ncmOrderId) || (apiNcl && !existing.nclOrderId);
+        const missingRtv = Boolean(orderData.isRTV) && !existing.isRTV;
+        if (missingExternalIds || missingRtv) {
+          changedOrderData.push(orderData);
+          continue;
+        }
         // ponytail: timestamps equal ≠ status equal — tracking can still promote (e.g. to Delivered);
         // skip only terminal rows whose status can no longer advance
         if (['Delivered', 'Cancelled', 'Returned'].includes(existing.orderStatus)) {
@@ -406,6 +570,20 @@ const syncNepalcanOrders = async (token = null) => {
     ].filter(Boolean);
 
     const trackingMap = changedIds.length > 0 ? await batchFetchTracking(changedIds) : new Map();
+
+    // Enrich changed/new orders with Commerce detail (list endpoint misses isRTV/external IDs/weight)
+    const detailSource = [...newOrderData, ...changedOrderData];
+    const detailMap = detailSource.length > 0 ? await batchFetchDetails(detailSource, 5) : new Map();
+    for (let i = 0; i < newOrderData.length; i++) {
+      const id = newOrderData[i].orderId || newOrderData[i]._id;
+      const d = detailMap.get(id);
+      if (d) newOrderData[i] = mergeDetailIntoOrderData(newOrderData[i], d);
+    }
+    for (let i = 0; i < changedOrderData.length; i++) {
+      const id = changedOrderData[i].orderId || changedOrderData[i]._id;
+      const d = detailMap.get(id);
+      if (d) changedOrderData[i] = mergeDetailIntoOrderData(changedOrderData[i], d);
+    }
 
     // Resolve vendor_lead_id for all changed orders in batch
     const vendorNames = [...newOrderData, ...changedOrderData]
@@ -437,7 +615,8 @@ const syncNepalcanOrders = async (token = null) => {
       const vendorLeadId = orderData.vendor
         ? (vendorLeadMap.get(orderData.vendor.toLowerCase()) || vendorLeadMap.get(orderData.vendor))
         : null;
-      const update = buildOrderUpdate(orderData, trackingData, null);
+      const detailData = detailMap.get(orderId) || null;
+      const update = buildOrderUpdate(orderData, trackingData, null, detailData);
       update.update.$setOnInsert.vendor_lead_id = vendorLeadId;
       upsertOps.push({ updateOne: { ...update, upsert: true } });
       statChanges.push({ prev: null, next: update.nextState });
@@ -452,7 +631,8 @@ const syncNepalcanOrders = async (token = null) => {
       const vendorLeadId = orderData.vendor
         ? (vendorLeadMap.get(orderData.vendor.toLowerCase()) || vendorLeadMap.get(orderData.vendor))
         : null;
-      const update = buildOrderUpdate(orderData, trackingData, existing);
+      const detailData = detailMap.get(orderId) || null;
+      const update = buildOrderUpdate(orderData, trackingData, existing, detailData);
       if (vendorLeadId) {
         update.update.$set.vendor_lead_id = vendorLeadId;
       }
@@ -654,6 +834,13 @@ const syncNepalcanOrders = async (token = null) => {
   });
 
   console.log(`[Nepalcan Sync] Done in ${durationMs}ms — ${synced} synced (${newCount} new, ${updatedCount} updated, ${skippedCount} skipped)`);
+
+  // Non-blocking: sync NCM portal logistics for Processing orders with external IDs only
+  setImmediate(() => {
+    require('./ncmPortalService').syncProcessingOrdersFromPortal({ limit: 50, delayMs: 500 })
+      .then(r => console.log('[NCM Portal Sync] background', JSON.stringify({ synced: r.synced, failed: r.failed, total: r.total })))
+      .catch(e => console.error('[NCM Portal Sync] background error', e.message));
+  });
 
   return {
     synced,

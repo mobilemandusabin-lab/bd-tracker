@@ -129,10 +129,40 @@ const fetchOrderDetail = async (nepalcanId) => {
 };
 
 const saveOrderDetail = async (orderId, detail) => {
+  const { classifyAndGetDetails } = require('./cityCategoryService');
+  const existing = await NepalcanOrder.findById(orderId).select('ncmOriginBranch ncmDestinationBranch').lean();
+  const base = {
+    ...detail,
+    originBranch: detail.originBranch ?? null,
+    originBranchName: detail.originBranchName ?? null,
+    destinationBranch: detail.destinationBranch ?? null,
+    destinationBranchName: detail.destinationBranchName ?? null,
+  };
+  const classification = await classifyAndGetDetails({
+    originBranch: base.originBranch,
+    originBranchName: base.originBranchName,
+    destinationBranch: base.destinationBranch,
+    destinationBranchName: base.destinationBranchName,
+    ncmOriginBranch: existing?.ncmOriginBranch ?? null,
+    ncmDestinationBranch: existing?.ncmDestinationBranch ?? null,
+  });
   await NepalcanOrder.updateOne(
     { _id: orderId },
-    { $set: { detailData: detail, detailFetchedAt: new Date() } }
+    {
+      $set: {
+        detailData: detail,
+        detailFetchedAt: new Date(),
+        originBranch: base.originBranch,
+        originBranchName: base.originBranchName,
+        destinationBranch: base.destinationBranch,
+        destinationBranchName: base.destinationBranchName,
+        cityCategory: classification.cityCategory,
+        ncmRouteMismatch: classification.ncmRouteMismatch,
+        ncmRouteMismatchDetails: classification.ncmRouteMismatchDetails
+      }
+    }
   );
+  return { ...detail, cityCategory: classification.cityCategory, ncmRouteMismatch: classification.ncmRouteMismatch };
 };
 
 const fetchAndSaveOrderDetail = async (order) => {

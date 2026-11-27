@@ -14,7 +14,10 @@ const {
   getNepalcanOrderSummary,
   rebuildNepalcanOrderStats,
   syncNepalcanOrders,
-  recalculateRevenue
+  recalculateRevenue,
+  syncExternalLogistics,
+  setManualNcmOrderId,
+  resolveFollowUpIssue
 } = require('../controllers/nepalcanOrderController');
 const { runAudit, getAuditResults, dismissAuditOrder, undismissAuditOrder, getDismissedOrders } = require('../controllers/nepalcanAuditController');
 const { protect } = require('../middlewares/authMiddleware');
@@ -22,14 +25,24 @@ const { requirePermission } = require('../middlewares/permissionMiddleware');
 
 const router = express.Router();
 
-// All routes require authentication and nepalcan permission
+// All routes require authentication
 router.use(protect);
+
+// Follow-up operations (Internal Operations) - separate permission
+router.get('/follow-ups', requirePermission('followup_operations.view'), require('../controllers/nepalcanOrderController').getFollowUpOperations);
+router.patch('/follow-ups/:orderId/manual-ncm-id', requirePermission('followup_operations.view'), setManualNcmOrderId);
+router.patch('/follow-ups/:orderId/resolve-issue', requirePermission('followup_operations.view'), resolveFollowUpIssue);
+
+// Remaining routes require nepalcan permission
 router.use(requirePermission('nepalcan.manage'));
 
 // Sync is handled by POST /api/v1/nepalcan/sync-all or cron /api/cron/sync
 
 // Sync Nepalcan orders only
 router.post('/sync', syncNepalcanOrders);
+
+// Sync NCM portal external logistics (Processing orders with external IDs only)
+router.post('/sync-external-logistics', syncExternalLogistics);
 
 // Get orders with filtering
 router.get('/orders', getNepalcanOrders);

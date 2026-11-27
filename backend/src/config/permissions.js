@@ -107,6 +107,9 @@ const PERMISSIONS = {
   FINANCE_CREATE: 'finance.create',
   FINANCE_UPDATE: 'finance.update',
   FINANCE_DELETE: 'finance.delete',
+
+  // ── Follow Up Operations ───────────────────────────────────────
+  FOLLOWUP_OPERATIONS_VIEW: 'followup_operations.view',
 };
 
 // Default permissions for each role
@@ -168,6 +171,7 @@ const DEFAULT_ROLE_PERMISSIONS = {
     PERMISSIONS.FINANCE_CREATE,
     PERMISSIONS.FINANCE_UPDATE,
     PERMISSIONS.FINANCE_DELETE,
+    PERMISSIONS.FOLLOWUP_OPERATIONS_VIEW,
   ],
 
   user: [

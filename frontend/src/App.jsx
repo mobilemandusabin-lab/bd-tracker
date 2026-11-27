@@ -29,6 +29,7 @@ import VendorSnapshotsPage from './pages/VendorSnapshotsPage';
 import DepartmentsPage from './pages/DepartmentsPage';
 import ExtensionPage from './pages/ExtensionPage';
 import OperationsAnalyticsPage from './pages/OperationsAnalyticsPage';
+import FollowUpOperationsPage from './pages/FollowUpOperationsPage';
 import OperationalGoalsPage from './pages/OperationalGoalsPage';
 import FinancePage from './pages/FinancePage';
 import ProtectedRoute from './components/ProtectedRoute';
@@ -125,6 +126,11 @@ function App() {
             <Route path="operational-goals" element={
               <ProtectedRoute permissions={['extension.view']}>
                 <OperationalGoalsPage />
+              </ProtectedRoute>
+            } />
+            <Route path="follow-up-operations" element={
+              <ProtectedRoute permissions={['followup_operations.view']}>
+                <FollowUpOperationsPage />
               </ProtectedRoute>
             } />
             <Route path="finance" element={
