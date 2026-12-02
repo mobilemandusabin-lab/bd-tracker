@@ -1,10 +1,10 @@
 {
   "manifest_version": 3,
   "name": "BD Tracker Extension",
-  "version": "1.0.13",
+  "version": "1.0.14",
   "description": "Captures listing, QC, and spec events from Nepalcan marketplace",
   "permissions": ["storage", "alarms", "webRequest"],
-  "host_permissions": ["https://commerce.thecanbrand.com/*", "https://demo.commerce.thecanbrand.com/*", "http://localhost:5000/*"],
+  "host_permissions": ["https://commerce.thecanbrand.com/*", "https://demo.commerce.thecanbrand.com/*", "https://bd-tracker-bdyz.onrender.com/*", "http://localhost:5000/*"],
   "background": {
     "service_worker": "background.js"
   },

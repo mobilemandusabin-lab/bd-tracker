@@ -29,6 +29,7 @@ const financeRoutes = require('./routes/financeRoutes');
 const weeklyReportRoutes = require('./routes/weeklyReportRoutes');
 const reportHeadingRoutes = require('./routes/reportHeadingRoutes');
 const syncRoutes = require('./routes/syncRoutes');
+const syncController = require('./controllers/syncController');
 let aiRoutes;
 if (process.env.GROQ_API_KEY) {
   aiRoutes = require('./routes/aiRoutes');
@@ -126,6 +127,8 @@ if (aiRoutes) app.use('/api/v1/ai', aiRoutes);
 // Sync API — resumable batches. Worker auth = SYNC_WORKER_KEY query param (external cron).
 // Start endpoint (POST /api/v1/dashboard/sync-all) keeps dashboard JWT auth.
 app.use('/api/sync', syncRoutes);
+// Legacy/cron-job.org friendly alias (same as /api/sync/kick)
+app.all('/api/cron/sync', syncController.kickSync);
 
 // Serve Static Frontend in Production
 if (process.env.NODE_ENV === 'production') {
