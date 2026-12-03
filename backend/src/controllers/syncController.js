@@ -2,20 +2,20 @@ const crypto = require('crypto');
 const SyncJob = require('../models/SyncJob');
 const { loginToNepalcan } = require('../services/nepalcanAuthService');
 const {
-  processOrdersPage, processDetailsBatch, processTrackingBatch, processVendorsPage, processBranchesBatch
+  processOrdersPage, processDetailsBatch, processTrackingBatch, processVendorsPage, processBranchesBatch, processNcmPortalBatch
 } = require('../services/syncBatchService');
 
 const STALE_AFTER = parseInt(process.env.SYNC_STALE_AFTER) || 300;
 const LEASE_DURATION = parseInt(process.env.SYNC_LEASE_DURATION) || 240;
 const MAX_RETRIES = parseInt(process.env.SYNC_MAX_RETRIES) || 3;
 
-// Full sync intentionally stops after vendors. Service branches are managed
-// separately and are not part of the routine sales/vendor sync.
-const PHASES = ['orders', 'details', 'tracking', 'vendors'];
-const SYNC_TYPES = ['full', 'nepalcan_orders', 'details', 'tracking', 'nepalcan_vendors', 'branches'];
+// Full sync includes NCM portal logistics sync. Service branches are managed
+// separately and are not part of the routine full sync.
+const PHASES = ['orders', 'details', 'tracking', 'ncm_portal', 'vendors'];
+const SYNC_TYPES = ['full', 'nepalcan_orders', 'details', 'tracking', 'ncm_portal', 'nepalcan_vendors', 'branches'];
 const phaseFor = (syncType, payloadPhase) =>
   syncType === 'full' ? (payloadPhase || 'orders') : (
-    { nepalcan_orders: 'orders', details: 'details', tracking: 'tracking', nepalcan_vendors: 'vendors', branches: 'branches' }[syncType] || 'orders'
+    { nepalcan_orders: 'orders', details: 'details', tracking: 'tracking', ncm_portal: 'ncm_portal', nepalcan_vendors: 'vendors', branches: 'branches' }[syncType] || 'orders'
   );
 
 // ponytail: constant-time key check, no user auth on worker
@@ -167,6 +167,7 @@ const doBatch = async (job, workerId) => {
   if (phase === 'orders') r = await processOrdersPage(job, token);
   else if (phase === 'details') r = await processDetailsBatch(job);
   else if (phase === 'tracking') r = await processTrackingBatch(job);
+  else if (phase === 'ncm_portal') r = await processNcmPortalBatch(job);
   else if (phase === 'vendors') r = await processVendorsPage(job, token, null);
   else r = await processBranchesBatch(job, token);
 
@@ -220,7 +221,7 @@ const doBatch = async (job, workerId) => {
   } else {
     // Batch returned more work to do: advance the cursor for this phase
     if (phase === 'orders' || phase === 'vendors') update.current_page = (job.current_page || 1) + 1;
-    else update.last_processed_id = r.last_processed_id || job.last_processed_id;
+    else if (phase !== 'ncm_portal') update.last_processed_id = r.last_processed_id || job.last_processed_id;
     if (job.sync_type === 'full') update['payload.phase'] = phase;
   }
   if (r.totalApi && job.sync_type === 'full') update['payload.totalApi'] = r.totalApi;

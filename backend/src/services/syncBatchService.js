@@ -392,7 +392,32 @@ const processBranchesBatch = async (job, token) => {
   return { done: remaining === 0, last_processed_id: lastId, successful, failed, count: vendors.length };
 };
 
+const processNcmPortalBatch = async (job) => {
+  const { syncProcessingOrdersFromPortal } = require('./ncmPortalService');
+  const limit = parseInt(process.env.NCM_SYNC_BATCH_SIZE) || 25;
+  const statuses = Array.isArray(job.payload?.ncmStatuses) && job.payload.ncmStatuses.length
+    ? job.payload.ncmStatuses
+    : ['Pending', 'Hold', 'Processing', 'Shipped', 'Cancelled', 'Returned', 'Returning', 'Return Processing', 'Return Delivered'];
+
+  const result = await syncProcessingOrdersFromPortal({
+    limit,
+    delayMs: parseInt(process.env.NCM_SYNC_DELAY_MS) || 300,
+    staleMs: parseInt(process.env.NCM_SYNC_STALE_MS) || 30 * 60 * 1000,
+    statuses
+  });
+
+  for (const err of result.errors || []) pushError(job, err.orderId || err.portalId, err.message);
+  const count = (result.synced || 0) + (result.skipped || 0) + (result.failed || 0);
+  return {
+    done: (result.total || 0) === 0 || (result.total || 0) < limit,
+    successful: (result.synced || 0) + (result.skipped || 0),
+    failed: result.failed || 0,
+    count,
+    totalApi: result.total || 0
+  };
+};
+
 module.exports = {
-  processOrdersPage, processDetailsBatch, processTrackingBatch, processVendorsPage, processBranchesBatch,
+  processOrdersPage, processDetailsBatch, processTrackingBatch, processVendorsPage, processBranchesBatch, processNcmPortalBatch,
   buildLeadData, fetchOrdersPage, fetchVendorsPage
 };
