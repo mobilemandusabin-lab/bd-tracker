@@ -1792,6 +1792,15 @@ exports.getFollowUpOperations = async (req, res) => {
     const filter = { ...baseFilter };
     if (req.query.mismatchOnly === 'true') filter.ncmRouteMismatch = true;
     if (req.query.cityCategory) filter.cityCategory = req.query.cityCategory;
+    if (req.query.orderStatus && String(req.query.orderStatus).trim()) {
+      const allowed = ['Pending', 'Hold', 'Processing', 'Shipped', 'Delivered', 'Cancelled', 'Returned', 'Returning', 'Return Processing', 'Return Delivered'];
+      const wanted = String(req.query.orderStatus).trim();
+      if (allowed.includes(wanted)) filter.orderStatus = wanted;
+    }
+    if (req.query.vendor && String(req.query.vendor).trim()) {
+      const vrx = new RegExp(String(req.query.vendor).trim().replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'i');
+      filter.$and = [...(filter.$and || []), { $or: [{ vendor: vrx }, { customer: vrx }] }];
+    }
     if (req.query.search && String(req.query.search).trim()) {
       const rx = new RegExp(String(req.query.search).trim().replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'i');
       filter.$and = [...(filter.$and || []), {
@@ -1826,10 +1835,16 @@ exports.getFollowUpOperations = async (req, res) => {
       $or: [{ ourWeightKg: { $gt: 2 } }, { ncmWeightKg: { $gt: 2 } }]
     };
 
+    const sortParam = req.query.sort === 'latest' ? 'latest' : req.query.sort === 'oldest' ? 'oldest' : '';
+    let sortObj;
+    if (sortParam === 'latest') sortObj = { createdAt: -1, _id: -1 };
+    else if (sortParam === 'oldest') sortObj = { createdAt: 1, _id: 1 };
+    else sortObj = (tab === 'weight' || tab === 'price') ? { ncmPortalSyncedAt: -1, createdAt: -1 } : { createdAt: 1, _id: 1 };
+
     const [orders, total, countsAgg, ordersTabCount, returningTabCount, weightActiveCount, weightSolvedCount, weightOver2kgCount, priceActiveCount, priceSolvedCount] = await Promise.all([
       NepalcanOrder.find(filter)
         .select(selectFields)
-        .sort(tab === 'weight' || tab === 'price' ? { ncmPortalSyncedAt: -1, createdAt: -1 } : { createdAt: 1, _id: 1 })
+        .sort(sortObj)
         .skip(skip)
         .limit(limit)
         .lean(),

@@ -68,6 +68,8 @@ const Modal = ({ title, onClose, children }) => (
   </div>
 );
 
+const STATUS_OPTIONS = ['Pending', 'Hold', 'Processing', 'Shipped', 'Delivered', 'Cancelled', 'Returned', 'Returning', 'Return Processing', 'Return Delivered'];
+
 const FollowUpOperationsPage = () => {
   const token = localStorage.getItem('token');
   const auth = { headers: { Authorization: `Bearer ${token}` } };
@@ -80,6 +82,9 @@ const FollowUpOperationsPage = () => {
   const [cityCategory, setCityCategory] = useState('all');
   const [search, setSearch] = useState('');
   const [searchInput, setSearchInput] = useState('');
+  const [statusFilter, setStatusFilter] = useState('');
+  const [vendorFilter, setVendorFilter] = useState('');
+  const [sortBy, setSortBy] = useState('oldest');
   const [cityCounts, setCityCounts] = useState({ all: 0, same_city: 0, major_city: 0, third_tier_city: 0, na: 0 });
   const [tabCounts, setTabCounts] = useState({ orders: 0, returning: 0, weight: 0, weightSolved: 0, weightOver2kg: 0, price: 0, priceSolved: 0 });
   const [pagination, setPagination] = useState({ total: 0, page: 1, totalPages: 1 });
@@ -91,13 +96,15 @@ const FollowUpOperationsPage = () => {
   const [resolveNote, setResolveNote] = useState('');
   const [resolveSaving, setResolveSaving] = useState(false);
 
-  const fetchData = async (p = 1, cat = cityCategory, tab = mainTab, iStatus = issueStatus, q = search) => {
+  const fetchData = async (p = 1, cat = cityCategory, tab = mainTab, iStatus = issueStatus, q = search, status = statusFilter, sort = sortBy, vendor = vendorFilter) => {
     try {
       setLoading(true);
       setError(null);
-      const params = { page: p, limit: 50, tab, issueStatus: iStatus };
+      const params = { page: p, limit: 50, tab, issueStatus: iStatus, sort };
       if ((tab === 'orders' || tab === 'returning') && cat && cat !== 'all') params.cityCategory = cat;
       if (q && q.trim()) params.search = q.trim();
+      if (status && status.trim()) params.orderStatus = status.trim();
+      if (vendor && vendor.trim()) params.vendor = vendor.trim();
       const res = await axios.get(`${API_URL}/nepalcan-orders/follow-ups`, { params, ...auth });
       setOrders(res.data.data?.orders || []);
       setCityCounts(res.data.data?.cityCounts || { all: 0, same_city: 0, major_city: 0, third_tier_city: 0, na: 0 });
@@ -110,21 +117,23 @@ const FollowUpOperationsPage = () => {
     }
   };
 
-  useEffect(() => { fetchData(1, 'all', 'orders', 'active'); }, []);
+  useEffect(() => { fetchData(1, 'all', 'orders', 'active', '', '', 'oldest', ''); }, []);
 
   const onMainTab = (tab) => {
     setMainTab(tab);
     setCityCategory('all');
     setIssueStatus('active');
+    setStatusFilter('');
     setPage(1);
-    fetchData(1, 'all', tab, 'active');
+    const nextSort = sortBy || ((tab === 'weight' || tab === 'price') ? 'latest' : 'oldest');
+    fetchData(1, 'all', tab, 'active', search, '', nextSort, vendorFilter);
   };
   const onIssueStatus = (status) => {
     setIssueStatus(status);
     setPage(1);
-    fetchData(1, cityCategory, mainTab, status);
+    fetchData(1, cityCategory, mainTab, status, search, statusFilter, sortBy, vendorFilter);
   };
-  const onCityTab = (key) => { setCityCategory(key); setPage(1); fetchData(1, key, mainTab, issueStatus); };
+  const onCityTab = (key) => { setCityCategory(key); setPage(1); fetchData(1, key, mainTab, issueStatus, search, statusFilter, sortBy, vendorFilter); };
 
   const openIdModal = (order) => {
     setIdModal(order);
@@ -138,7 +147,7 @@ const FollowUpOperationsPage = () => {
       await axios.patch(`${API_URL}/nepalcan-orders/follow-ups/${idModal.orderId}/manual-ncm-id`, { ncmManualOrderId: idValue.trim() || null }, auth);
       setIdModal(null);
       setIdValue('');
-      fetchData(page, cityCategory, mainTab, issueStatus);
+      fetchData(page, cityCategory, mainTab, issueStatus, search, statusFilter, sortBy, vendorFilter);
     } catch (err) {
       alert(err.response?.data?.message || 'Failed to save NCM ID');
     } finally {
@@ -153,7 +162,7 @@ const FollowUpOperationsPage = () => {
       await axios.patch(`${API_URL}/nepalcan-orders/follow-ups/${resolveModal.order.orderId}/resolve-issue`, { type: resolveModal.type, note: resolveNote.trim() }, auth);
       setResolveModal(null);
       setResolveNote('');
-      fetchData(page, cityCategory, mainTab, issueStatus);
+      fetchData(page, cityCategory, mainTab, issueStatus, search, statusFilter, sortBy, vendorFilter);
     } catch (err) {
       alert(err.response?.data?.message || 'Failed to resolve issue');
     } finally {
@@ -173,24 +182,53 @@ const FollowUpOperationsPage = () => {
             <span className="text-[10px] font-bold text-red-600 uppercase tracking-widest">Internal Operations</span>
           </div>
           <h1 className="text-2xl lg:text-3xl font-extrabold text-slate-900 tracking-tight">Follow Up Operations</h1>
-          <p className="text-sm text-slate-500 mt-1">Process oldest orders first. Track returns, weight mismatches, and price change logs.</p>
+          <p className="text-sm text-slate-500 mt-1">Process orders by age. Track returns, weight mismatches, and price change logs.</p>
         </div>
-        <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2 w-full lg:w-auto">
-          <form onSubmit={(e) => { e.preventDefault(); const q = searchInput.trim(); setSearch(q); setPage(1); fetchData(1, cityCategory, mainTab, issueStatus, q); }} className="flex items-center gap-2 w-full sm:w-auto">
+        <div className="flex flex-col gap-2 w-full lg:w-auto">
+          <form onSubmit={(e) => { e.preventDefault(); const q = searchInput.trim(); setSearch(q); setPage(1); fetchData(1, cityCategory, mainTab, issueStatus, q, statusFilter, sortBy, vendorFilter); }} className="flex flex-wrap items-center gap-2">
             <input
               value={searchInput}
               onChange={(e) => setSearchInput(e.target.value)}
               placeholder="Search order / NCM / name / contact..."
-              className="w-full sm:w-72 px-3 py-2.5 bg-white border border-slate-200 rounded-xl text-xs font-semibold text-slate-700 placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-red-500/20 focus:border-red-300 shadow-sm"
+              className="w-full sm:w-64 px-3 py-2.5 bg-white border border-slate-200 rounded-xl text-xs font-semibold text-slate-700 placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-red-500/20 focus:border-red-300 shadow-sm"
             />
+            <input
+              value={vendorFilter}
+              onChange={(e) => { const v = e.target.value; const q = searchInput.trim(); setSearch(q); setVendorFilter(v); setPage(1); fetchData(1, cityCategory, mainTab, issueStatus, q, statusFilter, sortBy, v); }}
+              placeholder="Filter vendor..."
+              className="w-full sm:w-44 px-3 py-2.5 bg-white border border-slate-200 rounded-xl text-xs font-semibold text-slate-700 placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-red-500/20 focus:border-red-300 shadow-sm"
+            />
+            <select
+              value={statusFilter}
+              onChange={(e) => { const v = e.target.value; const q = searchInput.trim(); setSearch(q); setStatusFilter(v); setPage(1); fetchData(1, cityCategory, mainTab, issueStatus, q, v, sortBy, vendorFilter); }}
+              className="px-3 py-2.5 bg-white border border-slate-200 rounded-xl text-xs font-semibold text-slate-700 focus:outline-none focus:ring-2 focus:ring-red-500/20 focus:border-red-300 shadow-sm"
+            >
+              <option value="">All Statuses</option>
+              {(mainTab === 'returning'
+                ? ['Returning', 'Return Processing', 'Return Delivered']
+                : mainTab === 'orders'
+                  ? ['Processing']
+                  : STATUS_OPTIONS
+              ).map((s) => (
+                <option key={s} value={s}>{s}</option>
+              ))}
+            </select>
+            <select
+              value={sortBy}
+              onChange={(e) => { const v = e.target.value; const q = searchInput.trim(); setSearch(q); setSortBy(v); setPage(1); fetchData(1, cityCategory, mainTab, issueStatus, q, statusFilter, v, vendorFilter); }}
+              className="px-3 py-2.5 bg-white border border-slate-200 rounded-xl text-xs font-semibold text-slate-700 focus:outline-none focus:ring-2 focus:ring-red-500/20 focus:border-red-300 shadow-sm"
+            >
+              <option value="oldest">Oldest first</option>
+              <option value="latest">Latest first</option>
+            </select>
             <button type="submit" className="px-4 py-2.5 bg-slate-900 text-white rounded-xl text-xs font-bold hover:bg-slate-800 shadow-sm shrink-0">Search</button>
-            {search && (
-              <button type="button" onClick={() => { setSearchInput(''); setSearch(''); setPage(1); fetchData(1, cityCategory, mainTab, issueStatus, ''); }} className="px-3 py-2.5 bg-white border border-slate-200 rounded-xl text-xs font-bold text-slate-600 hover:bg-slate-50 shadow-sm shrink-0">Clear</button>
+            {(search || vendorFilter || statusFilter) && (
+              <button type="button" onClick={() => { setSearchInput(''); setSearch(''); setVendorFilter(''); setStatusFilter(''); setPage(1); fetchData(1, cityCategory, mainTab, issueStatus, '', '', sortBy, ''); }} className="px-3 py-2.5 bg-white border border-slate-200 rounded-xl text-xs font-bold text-slate-600 hover:bg-slate-50 shadow-sm shrink-0">Clear</button>
             )}
+            <button type="button" onClick={() => fetchData(page, cityCategory, mainTab, issueStatus, search, statusFilter, sortBy, vendorFilter)} className="flex items-center justify-center gap-2 px-4 py-2.5 bg-white border border-slate-200 rounded-xl text-xs font-bold text-slate-700 hover:bg-slate-50 shadow-sm shrink-0">
+              <RefreshCw size={14} /> Refresh
+            </button>
           </form>
-          <button onClick={() => fetchData(page, cityCategory, mainTab, issueStatus, search)} className="flex items-center justify-center gap-2 px-4 py-2.5 bg-white border border-slate-200 rounded-xl text-xs font-bold text-slate-700 hover:bg-slate-50 shadow-sm shrink-0">
-            <RefreshCw size={14} /> Refresh
-          </button>
         </div>
       </div>
 
@@ -249,7 +287,7 @@ const FollowUpOperationsPage = () => {
           <div className="flex items-center gap-2">
             <Clock size={16} className="text-red-600" />
             <span className="text-sm font-bold text-slate-700">
-              {isIssueTab ? (issueStatus === 'solved' ? 'Solved Issues' : 'Active Issues') : 'Oldest First'}
+              {isIssueTab ? (issueStatus === 'solved' ? 'Solved Issues' : 'Active Issues') : (sortBy === 'latest' ? 'Latest First' : 'Oldest First')}
             </span>
             <span className="text-xs text-slate-400">
               {mainTab === 'returning' ? 'RTV / return-flow orders' : mainTab === 'weight' ? 'Our weight vs NCM weight mismatch' : mainTab === 'price' ? 'Orders with NCM price change logs' : 'Urgent aged processing orders'}
@@ -269,11 +307,12 @@ const FollowUpOperationsPage = () => {
           </div>
         ) : (
           <div className="overflow-x-auto">
-            <table className="w-full text-sm min-w-[1120px]">
+            <table className="w-full text-sm min-w-[1180px]">
               <thead className="bg-slate-50/80">
                 <tr className="text-left text-[10px] font-bold uppercase tracking-wider text-slate-400">
                   <th className="px-4 py-3">Age</th>
                   <th className="px-4 py-3">Order</th>
+                  <th className="px-4 py-3">Vendor</th>
                   <th className="px-4 py-3">NCM IDs</th>
                   <th className="px-4 py-3">Nepalcan / NCM Route</th>
                   <th className="px-4 py-3">City / Status</th>
@@ -301,8 +340,11 @@ const FollowUpOperationsPage = () => {
                       </td>
                       <td className="px-4 py-3">
                         <div className="font-bold text-slate-900">{o.orderId}</div>
-                        <div className="text-xs text-slate-500">{o.vendor || o.customer || '-'}</div>
+                        <div className="text-xs text-slate-500">{o.customer || '-'}</div>
                         {o.totalAmount != null && <div className="text-[10px] text-slate-400 mt-0.5">Rs. {Number(o.totalAmount).toLocaleString()}</div>}
+                      </td>
+                      <td className="px-4 py-3">
+                        <div className="text-xs font-semibold text-slate-800 max-w-[180px] truncate" title={o.vendor || ''}>{o.vendor || '-'}</div>
                       </td>
                       <td className="px-4 py-3 text-xs text-slate-600">
                         <div>Sync: <span className={`font-semibold ${syncId ? 'text-slate-800' : 'text-slate-400'}`}>{syncId || '-'}</span></div>
@@ -317,6 +359,11 @@ const FollowUpOperationsPage = () => {
                       <td className="px-4 py-3">
                         <span className={`inline-flex px-2 py-1 rounded-md text-[10px] font-bold border ${cityBadgeClass(o.cityCategory)}`}>{CITY_LABELS[o.cityCategory] || 'N/A City'}</span>
                         <div className="mt-1.5"><span className={`inline-flex px-2 py-1 rounded-md text-[10px] font-bold border ${statusBadge(o.orderStatus)}`}>{o.orderStatus || '-'}</span></div>
+                        <div className="mt-1.5 text-[10px] text-slate-500">
+                          <span className="font-semibold text-slate-400">NCM:</span>{' '}
+                          <span className={`font-semibold ${o.ncmPortalStatus ? 'text-slate-700' : 'text-slate-400'}`}>{o.ncmPortalStatus || 'Not synced'}</span>
+                        </div>
+                        {o.ncmPortalSyncedAt && <div className="text-[9px] text-slate-400 mt-0.5">Synced {formatNepaliDateTime(o.ncmPortalSyncedAt)}</div>}
                         {o.isRTV && <div className="mt-1"><span className="inline-flex px-2 py-0.5 rounded-md text-[10px] font-bold bg-orange-50 text-orange-700 border border-orange-200">RTV</span></div>}
                         {o.weightMismatch && !o.weightIssueResolved && <div className="mt-1"><span className="inline-flex px-2 py-0.5 rounded-md text-[10px] font-bold bg-amber-50 text-amber-700 border border-amber-200">Weight Issue</span></div>}
                         {Array.isArray(o.ncmPriceChangeLogs) && o.ncmPriceChangeLogs.length > 0 && !o.priceIssueResolved && <div className="mt-1"><span className="inline-flex px-2 py-0.5 rounded-md text-[10px] font-bold bg-violet-50 text-violet-700 border border-violet-200">Price Logs</span></div>}
@@ -385,8 +432,8 @@ const FollowUpOperationsPage = () => {
           <div className="px-5 py-4 border-t border-slate-100 flex items-center justify-between">
             <span className="text-xs text-slate-400">Page {pagination.page} of {pagination.totalPages}</span>
             <div className="flex gap-2">
-              <button disabled={page <= 1} onClick={() => { const p = page - 1; setPage(p); fetchData(p, cityCategory, mainTab, issueStatus); }} className="px-3 py-1.5 text-xs font-bold rounded-lg border border-slate-200 disabled:opacity-40 hover:bg-slate-50">Prev</button>
-              <button disabled={page >= pagination.totalPages} onClick={() => { const p = page + 1; setPage(p); fetchData(p, cityCategory, mainTab, issueStatus); }} className="px-3 py-1.5 text-xs font-bold rounded-lg border border-slate-200 disabled:opacity-40 hover:bg-slate-50">Next</button>
+              <button disabled={page <= 1} onClick={() => { const p = page - 1; setPage(p); fetchData(p, cityCategory, mainTab, issueStatus, search, statusFilter, sortBy, vendorFilter); }} className="px-3 py-1.5 text-xs font-bold rounded-lg border border-slate-200 disabled:opacity-40 hover:bg-slate-50">Prev</button>
+              <button disabled={page >= pagination.totalPages} onClick={() => { const p = page + 1; setPage(p); fetchData(p, cityCategory, mainTab, issueStatus, search, statusFilter, sortBy, vendorFilter); }} className="px-3 py-1.5 text-xs font-bold rounded-lg border border-slate-200 disabled:opacity-40 hover:bg-slate-50">Next</button>
             </div>
           </div>
         )}
