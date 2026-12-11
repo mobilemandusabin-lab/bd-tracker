@@ -1797,9 +1797,12 @@ exports.getFollowUpOperations = async (req, res) => {
       const wanted = String(req.query.orderStatus).trim();
       if (allowed.includes(wanted)) filter.orderStatus = wanted;
     }
+    if (req.query.ncmPortalStatus && String(req.query.ncmPortalStatus).trim()) {
+      filter.ncmPortalStatus = String(req.query.ncmPortalStatus).trim();
+    }
     if (req.query.vendor && String(req.query.vendor).trim()) {
-      const vrx = new RegExp(String(req.query.vendor).trim().replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'i');
-      filter.$and = [...(filter.$and || []), { $or: [{ vendor: vrx }, { customer: vrx }] }];
+      const v = String(req.query.vendor).trim();
+      filter.$and = [...(filter.$and || []), { $or: [{ vendor: v }, { customer: v }] }];
     }
     if (req.query.search && String(req.query.search).trim()) {
       const rx = new RegExp(String(req.query.search).trim().replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'i');
@@ -1841,7 +1844,7 @@ exports.getFollowUpOperations = async (req, res) => {
     else if (sortParam === 'oldest') sortObj = { createdAt: 1, _id: 1 };
     else sortObj = (tab === 'weight' || tab === 'price') ? { ncmPortalSyncedAt: -1, createdAt: -1 } : { createdAt: 1, _id: 1 };
 
-    const [orders, total, countsAgg, ordersTabCount, returningTabCount, weightActiveCount, weightSolvedCount, weightOver2kgCount, priceActiveCount, priceSolvedCount] = await Promise.all([
+    const [orders, total, countsAgg, ordersTabCount, returningTabCount, weightActiveCount, weightSolvedCount, weightOver2kgCount, priceActiveCount, priceSolvedCount, vendorOptions, ncmStatusOptions] = await Promise.all([
       NepalcanOrder.find(filter)
         .select(selectFields)
         .sort(sortObj)
@@ -1859,7 +1862,9 @@ exports.getFollowUpOperations = async (req, res) => {
       NepalcanOrder.countDocuments({ weightMismatch: true, weightIssueResolved: true }),
       NepalcanOrder.countDocuments(weightOver2kgCountBase),
       NepalcanOrder.countDocuments({ 'ncmPriceChangeLogs.0': { $exists: true }, priceIssueResolved: { $ne: true } }),
-      NepalcanOrder.countDocuments({ 'ncmPriceChangeLogs.0': { $exists: true }, priceIssueResolved: true })
+      NepalcanOrder.countDocuments({ 'ncmPriceChangeLogs.0': { $exists: true }, priceIssueResolved: true }),
+      NepalcanOrder.distinct('vendor', { ...baseFilter, vendor: { $nin: [null, ''] } }),
+      NepalcanOrder.distinct('ncmPortalStatus', { ...baseFilter, ncmPortalStatus: { $nin: [null, ''] } })
     ]);
 
     const cityCounts = { all: 0, same_city: 0, major_city: 0, third_tier_city: 0, na: 0 };
@@ -1883,6 +1888,8 @@ exports.getFollowUpOperations = async (req, res) => {
           price: priceActiveCount,
           priceSolved: priceSolvedCount
         },
+        vendorOptions: (vendorOptions || []).filter(Boolean).sort((a, b) => String(a).localeCompare(String(b))),
+        ncmStatusOptions: (ncmStatusOptions || []).filter(Boolean).sort((a, b) => String(a).localeCompare(String(b))),
         tab,
         issueStatus,
         pagination: { total, page, limit, totalPages: Math.ceil(total / limit) }
