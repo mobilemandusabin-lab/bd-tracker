@@ -17,6 +17,7 @@ const {
   recalculateRevenue,
   syncExternalLogistics,
   setManualNcmOrderId,
+  dismissFollowUpOrder,
   resolveFollowUpIssue
 } = require('../controllers/nepalcanOrderController');
 const { runAudit, getAuditResults, dismissAuditOrder, undismissAuditOrder, getDismissedOrders } = require('../controllers/nepalcanAuditController');
@@ -32,6 +33,7 @@ router.use(protect);
 router.get('/follow-ups', requirePermission('followup_operations.view'), require('../controllers/nepalcanOrderController').getFollowUpOperations);
 router.patch('/follow-ups/:orderId/manual-ncm-id', requirePermission('followup_operations.view'), setManualNcmOrderId);
 router.patch('/follow-ups/:orderId/resolve-issue', requirePermission('followup_operations.view'), resolveFollowUpIssue);
+router.patch('/follow-ups/:orderId/dismiss', requirePermission('followup_operations.view'), dismissFollowUpOrder);
 
 // Remaining routes require nepalcan permission
 router.use(requirePermission('nepalcan.manage'));

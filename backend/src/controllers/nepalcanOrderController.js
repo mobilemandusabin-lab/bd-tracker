@@ -1790,6 +1790,7 @@ exports.getFollowUpOperations = async (req, res) => {
     else baseFilter = ordersBase;
 
     const filter = { ...baseFilter };
+    if (req.query.showDismissed !== 'true') filter.followUpDismissed = { $ne: true };
     if (req.query.mismatchOnly === 'true') filter.ncmRouteMismatch = true;
     if (req.query.cityCategory) filter.cityCategory = req.query.cityCategory;
     if (req.query.orderStatus && String(req.query.orderStatus).trim()) {
@@ -1942,6 +1943,32 @@ exports.setManualNcmOrderId = async (req, res) => {
     res.json({ status: 'success', data: { order: updated, syncResult } });
   } catch (err) {
     console.error('[Set Manual NCM ID] Error:', err);
+    res.status(500).json({ status: 'fail', message: err.message });
+  }
+};
+
+exports.dismissFollowUpOrder = async (req, res) => {
+  try {
+    const role = req.user?.role;
+    if (!['admin', 'super_admin'].includes(role)) {
+      return res.status(403).json({ status: 'fail', message: 'Admin access required' });
+    }
+    const { orderId } = req.params;
+    const { dismissed } = req.body || {};
+    const NepalcanOrder = require('../models/NepalcanOrder');
+    const order = await NepalcanOrder.findOne({ orderId });
+    if (!order) return res.status(404).json({ status: 'fail', message: 'Order not found' });
+
+    const next = dismissed === false ? false : true;
+    order.followUpDismissed = next;
+    order.followUpDismissedAt = next ? new Date() : null;
+    order.followUpDismissedBy = next ? (req.user?._id || null) : null;
+    order.followUpDismissedByName = next ? (req.user?.name || req.user?.email || 'Unknown') : null;
+    await order.save();
+
+    res.json({ status: 'success', data: { orderId: order.orderId, followUpDismissed: order.followUpDismissed } });
+  } catch (err) {
+    console.error('[Dismiss FollowUp Order] Error:', err);
     res.status(500).json({ status: 'fail', message: err.message });
   }
 };

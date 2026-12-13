@@ -84,6 +84,11 @@ const nepalcanOrderSchema = new mongoose.Schema({
   priceResolvedBy: { type: mongoose.Schema.Types.ObjectId, ref: 'User', default: null },
   priceResolvedByName: { type: String, default: null },
   priceResolvedAt: { type: Date, default: null },
+  // Follow-up operations dismiss (admin hide)
+  followUpDismissed: { type: Boolean, default: false },
+  followUpDismissedAt: { type: Date, default: null },
+  followUpDismissedBy: { type: mongoose.Schema.Types.ObjectId, ref: 'User', default: null },
+  followUpDismissedByName: { type: String, default: null },
   // Nepalcan sync (Commerce) route - source of truth for city classification
   originBranch: { type: String, default: null },
   originBranchName: { type: String, default: null },

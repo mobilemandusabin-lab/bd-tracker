@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react';
 import axios from 'axios';
-import { AlertTriangle, Clock, Loader2, RefreshCw, Route, MapPin, Package, RotateCcw, Scale, ReceiptText, Plus, CheckCircle2, X } from 'lucide-react';
+import { useSelector } from 'react-redux';
+import { AlertTriangle, Clock, Loader2, RefreshCw, Route, MapPin, Package, RotateCcw, Scale, ReceiptText, Plus, CheckCircle2, X, Trash2 } from 'lucide-react';
 import { API_URL } from '../config/api';
 import { formatNepaliDateTime } from '../utils/nepaliDate';
 
@@ -71,6 +72,8 @@ const Modal = ({ title, onClose, children }) => (
 const FollowUpOperationsPage = () => {
   const token = localStorage.getItem('token');
   const auth = { headers: { Authorization: `Bearer ${token}` } };
+  const { user } = useSelector((state) => state.auth || {});
+  const isAdmin = ['admin', 'super_admin'].includes(user?.role);
   const [orders, setOrders] = useState([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState(null);
@@ -95,6 +98,7 @@ const FollowUpOperationsPage = () => {
   const [resolveModal, setResolveModal] = useState(null); // { order, type }
   const [resolveNote, setResolveNote] = useState('');
   const [resolveSaving, setResolveSaving] = useState(false);
+  const [dismissingId, setDismissingId] = useState(null);
 
   const fetchData = async (p = 1, cat = cityCategory, tab = mainTab, iStatus = issueStatus, q = search, ncmStatus = ncmStatusFilter, sort = sortBy, vendor = vendorFilter) => {
     try {
@@ -170,6 +174,21 @@ const FollowUpOperationsPage = () => {
       alert(err.response?.data?.message || 'Failed to resolve issue');
     } finally {
       setResolveSaving(false);
+    }
+  };
+
+  const dismissOrder = async (order) => {
+    if (!order?.orderId) return;
+    const ok = window.confirm(`Remove ${order.orderId} from Follow Up Operations? (Admin only, can be restored later)`);
+    if (!ok) return;
+    try {
+      setDismissingId(order.orderId);
+      await axios.patch(`${API_URL}/nepalcan-orders/follow-ups/${order.orderId}/dismiss`, { dismissed: true }, auth);
+      fetchData(page, cityCategory, mainTab, issueStatus, search, ncmStatusFilter, sortBy, vendorFilter);
+    } catch (err) {
+      alert(err.response?.data?.message || 'Failed to remove order');
+    } finally {
+      setDismissingId(null);
     }
   };
 
@@ -312,6 +331,7 @@ const FollowUpOperationsPage = () => {
             <table className="w-full text-sm min-w-[1180px]">
               <thead className="bg-slate-50/80">
                 <tr className="text-left text-[10px] font-bold uppercase tracking-wider text-slate-400">
+                  <th className="px-4 py-3">S.N</th>
                   <th className="px-4 py-3">Age</th>
                   <th className="px-4 py-3">Order</th>
                   <th className="px-4 py-3">Vendor</th>
@@ -324,7 +344,7 @@ const FollowUpOperationsPage = () => {
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-100">
-                {orders.map((o) => {
+                {orders.map((o, idx) => {
                   const days = ageDays(o.createdAt);
                   const age = ageBadge(days);
                   const nepalcanRoute = (o.originBranchName || o.originBranch || o.destinationBranchName || o.destinationBranch)
@@ -334,8 +354,10 @@ const FollowUpOperationsPage = () => {
                     ? `${o.ncmOriginBranch || '?'} → ${o.ncmDestinationBranch || '?'}`
                     : '-';
                   const syncId = o.ncmOrderId || '';
+                  const sn = ((pagination.page || page || 1) - 1) * 50 + idx + 1;
                   return (
                     <tr key={o._id || o.orderId} className="hover:bg-slate-50/50 align-top">
+                      <td className="px-4 py-3 text-xs font-semibold text-slate-500">{sn}</td>
                       <td className="px-4 py-3">
                         <span className={`inline-flex px-2 py-1 rounded-md text-[10px] font-bold border ${age.cls}`}>{age.label}</span>
                         <div className="text-[10px] text-slate-400 mt-1">{o.createdAt ? formatNepaliDateTime(o.createdAt) : '-'}</div>
@@ -418,6 +440,11 @@ const FollowUpOperationsPage = () => {
                           {mainTab === 'price' && !o.priceIssueResolved && (
                             <button onClick={() => { setResolveModal({ order: o, type: 'price' }); setResolveNote(''); }} className="inline-flex items-center justify-center gap-1 px-2.5 py-1.5 rounded-lg text-[10px] font-bold bg-emerald-50 text-emerald-700 border border-emerald-200 hover:bg-emerald-100">
                               <CheckCircle2 size={11} /> Solved
+                            </button>
+                          )}
+                          {isAdmin && (
+                            <button onClick={() => dismissOrder(o)} disabled={dismissingId === o.orderId} className="inline-flex items-center justify-center gap-1 px-2.5 py-1.5 rounded-lg text-[10px] font-bold bg-red-50 text-red-700 border border-red-200 hover:bg-red-100 disabled:opacity-40">
+                              {dismissingId === o.orderId ? <Loader2 size={11} className="animate-spin" /> : <Trash2 size={11} />} Remove
                             </button>
                           )}
                         </div>
