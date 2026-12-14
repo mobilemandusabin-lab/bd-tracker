@@ -181,10 +181,43 @@ const FollowUpOperationsPage = () => {
     if (!order?.orderId) return;
     const ok = window.confirm(`Remove ${order.orderId} from Follow Up Operations? (Admin only, can be restored later)`);
     if (!ok) return;
+    const wasLastOnPage = orders.length === 1 && page > 1;
     try {
       setDismissingId(order.orderId);
       await axios.patch(`${API_URL}/nepalcan-orders/follow-ups/${order.orderId}/dismiss`, { dismissed: true }, auth);
-      fetchData(page, cityCategory, mainTab, issueStatus, search, ncmStatusFilter, sortBy, vendorFilter);
+
+      if (wasLastOnPage) {
+        const prevPage = page - 1;
+        setPage(prevPage);
+        await fetchData(prevPage, cityCategory, mainTab, issueStatus, search, ncmStatusFilter, sortBy, vendorFilter);
+        return;
+      }
+
+      setOrders((prev) => prev.filter((x) => x.orderId !== order.orderId));
+      setPagination((prev) => ({ ...prev, total: Math.max(0, (prev.total || 0) - 1) }));
+
+      if (mainTab === 'orders' || mainTab === 'returning') {
+        const cat = order.cityCategory || 'na';
+        setCityCounts((prev) => ({
+          ...prev,
+          all: Math.max(0, (prev.all || 0) - 1),
+          [cat]: Math.max(0, (prev[cat] || 0) - 1),
+        }));
+        setTabCounts((prev) => ({ ...prev, [mainTab]: Math.max(0, (prev[mainTab] || 0) - 1) }));
+      } else if (mainTab === 'weight') {
+        setTabCounts((prev) => ({
+          ...prev,
+          weight: issueStatus === 'active' ? Math.max(0, (prev.weight || 0) - 1) : prev.weight,
+          weightSolved: issueStatus === 'solved' ? Math.max(0, (prev.weightSolved || 0) - 1) : prev.weightSolved,
+          weightOver2kg: issueStatus === 'over2kg' ? Math.max(0, (prev.weightOver2kg || 0) - 1) : prev.weightOver2kg,
+        }));
+      } else if (mainTab === 'price') {
+        setTabCounts((prev) => ({
+          ...prev,
+          price: issueStatus === 'active' ? Math.max(0, (prev.price || 0) - 1) : prev.price,
+          priceSolved: issueStatus === 'solved' ? Math.max(0, (prev.priceSolved || 0) - 1) : prev.priceSolved,
+        }));
+      }
     } catch (err) {
       alert(err.response?.data?.message || 'Failed to remove order');
     } finally {

@@ -18,13 +18,13 @@ const {
 
 const API_BASE = 'https://commerce.thecanbrand.com/api';
 const MAX_RETRIES = parseInt(process.env.SYNC_MAX_RETRIES) || 3;
-// ponytail: tiny batches fit Hobby 10s / Render throttle; override via env
-const ORDERS_LIMIT = parseInt(process.env.SYNC_ORDERS_LIMIT) || 200;
-const TRACKING_LIMIT = parseInt(process.env.SYNC_TRACKING_LIMIT) || 25;
-const DETAILS_LIMIT = parseInt(process.env.SYNC_DETAILS_LIMIT) || 25;
-const VENDORS_LIMIT = parseInt(process.env.SYNC_VENDORS_LIMIT) || 25;
-const TRACKING_CONCURRENCY = parseInt(process.env.SYNC_TRACKING_CONCURRENCY) || 5;
-const DETAILS_CONCURRENCY = parseInt(process.env.SYNC_DETAILS_CONCURRENCY) || 5;
+// Fast defaults (overridable via env). Caps protect external APIs.
+const ORDERS_LIMIT = Math.min(parseInt(process.env.SYNC_ORDERS_LIMIT) || 500, 1000);
+const TRACKING_LIMIT = Math.min(parseInt(process.env.SYNC_TRACKING_LIMIT) || 100, 250);
+const DETAILS_LIMIT = Math.min(parseInt(process.env.SYNC_DETAILS_LIMIT) || 100, 250);
+const VENDORS_LIMIT = Math.min(parseInt(process.env.SYNC_VENDORS_LIMIT) || 100, 250);
+const TRACKING_CONCURRENCY = Math.min(parseInt(process.env.SYNC_TRACKING_CONCURRENCY) || 10, 20);
+const DETAILS_CONCURRENCY = Math.min(parseInt(process.env.SYNC_DETAILS_CONCURRENCY) || 10, 20);
 
 const authHeaders = (token) => ({
   'Content-Type': 'application/json',
@@ -394,15 +394,16 @@ const processBranchesBatch = async (job, token) => {
 
 const processNcmPortalBatch = async (job) => {
   const { syncProcessingOrdersFromPortal } = require('./ncmPortalService');
-  const limit = parseInt(process.env.NCM_SYNC_BATCH_SIZE) || 25;
+  const limit = Math.min(parseInt(process.env.NCM_SYNC_BATCH_SIZE) || 75, 200);
   const statuses = Array.isArray(job.payload?.ncmStatuses) && job.payload.ncmStatuses.length
     ? job.payload.ncmStatuses
     : ['Pending', 'Hold', 'Processing', 'Shipped', 'Cancelled', 'Returned', 'Returning', 'Return Processing', 'Return Delivered'];
 
   const result = await syncProcessingOrdersFromPortal({
     limit,
-    delayMs: parseInt(process.env.NCM_SYNC_DELAY_MS) || 300,
+    delayMs: Math.max(parseInt(process.env.NCM_SYNC_DELAY_MS) || 0, 0),
     staleMs: parseInt(process.env.NCM_SYNC_STALE_MS) || 30 * 60 * 1000,
+    concurrency: Math.min(parseInt(process.env.NCM_SYNC_CONCURRENCY) || 5, 10),
     statuses
   });
 

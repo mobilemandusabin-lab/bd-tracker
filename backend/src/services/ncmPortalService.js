@@ -385,7 +385,7 @@ const syncOrderFromPortal = async (order, { allowedStatuses = ['Processing'], fo
   return { synced: true, portalId, update };
 };
 
-const syncProcessingOrdersFromPortal = async ({ limit = 50, delayMs = 500, force = false, staleMs = 60 * 60 * 1000, statuses = ['Processing'] } = {}) => {
+const syncProcessingOrdersFromPortal = async ({ limit = 50, delayMs = 0, force = false, staleMs = 60 * 60 * 1000, statuses = ['Processing'], concurrency = 5 } = {}) => {
   const NepalcanOrder = require('../models/NepalcanOrder');
   const allowedStatuses = Array.isArray(statuses) && statuses.length ? statuses : ['Processing'];
   const externalIdFilter = {
@@ -428,20 +428,27 @@ const syncProcessingOrdersFromPortal = async ({ limit = 50, delayMs = 500, force
     .lean();
 
   const results = { total: orders.length, synced: 0, skipped: 0, failed: 0, errors: [] };
-  for (let i = 0; i < orders.length; i++) {
-    const order = orders[i];
-    try {
-      const r = await syncOrderFromPortal(order, { allowedStatuses });
-      if (r.synced) results.synced++;
-      else results.skipped++;
-    } catch (err) {
-      results.failed++;
-      results.errors.push({ orderId: order.orderId, portalId: order.ncmOrderId || order.nclOrderId, message: err.message });
+  const maxWorkers = Math.max(1, Math.min(parseInt(concurrency) || 1, 10));
+  let next = 0;
+
+  const worker = async () => {
+    while (true) {
+      const i = next++;
+      if (i >= orders.length) return;
+      const order = orders[i];
+      try {
+        const r = await syncOrderFromPortal(order, { allowedStatuses });
+        if (r.synced) results.synced++;
+        else results.skipped++;
+      } catch (err) {
+        results.failed++;
+        results.errors.push({ orderId: order.orderId, portalId: order.ncmOrderId || order.nclOrderId, message: err.message });
+      }
+      if (delayMs > 0) await new Promise((resolve) => setTimeout(resolve, delayMs));
     }
-    if (delayMs > 0 && i < orders.length - 1) {
-      await new Promise((resolve) => setTimeout(resolve, delayMs));
-    }
-  }
+  };
+
+  await Promise.all(Array.from({ length: Math.min(maxWorkers, orders.length || 1) }, () => worker()));
   return results;
 };
 
