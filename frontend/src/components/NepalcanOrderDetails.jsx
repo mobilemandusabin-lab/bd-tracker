@@ -19,6 +19,7 @@ const CITY_CATEGORY_LABELS = {
 
 const STATUS_COLORS = {
   Delivered: 'bg-emerald-100 text-emerald-700',
+  Confirmed: 'bg-sky-100 text-sky-700',
   Processing: 'bg-blue-100 text-blue-700',
   Shipped: 'bg-amber-100 text-amber-700',
   Cancelled: 'bg-red-100 text-red-700',
@@ -609,10 +610,12 @@ const NepalcanOrderDetails = ({ orderId, onBack }) => {
             <InfoRow label="RTV" value={tracking.isRTV ? 'Yes' : 'No'} />
             <InfoRow label="Unattended Count" value={tracking.unAttendedCount} />
             <InfoRow label="Settlement" value={tracking.settlementStatus?.vendorPaymentStatus} />
+            <InfoRow label="Pending → Confirmed" value={formatDuration(tracking.timings?.pendingToConfirmed?.hours)} />
+            <InfoRow label="Confirmed → Delivered" value={formatDuration(tracking.timings?.confirmedToDelivered?.hours)} />
             <InfoRow label="Fulfillment Duration" value={formatDuration(
-              tracking.createdAt && tracking.deliveredAt
+              tracking.timings?.pendingToDelivered?.hours ?? (tracking.createdAt && tracking.deliveredAt
                 ? Math.round((new Date(tracking.deliveredAt) - new Date(tracking.createdAt)) / (1000 * 60 * 60))
-                : null
+                : null)
             )} highlight />
             <InfoRow label="Created" value={tracking.createdAt ? formatNepaliDateTime(tracking.createdAt) : '-'} />
             <InfoRow label="Confirmed" value={tracking.confirmedAt ? formatNepaliDateTime(tracking.confirmedAt) : 'Not recorded'} />

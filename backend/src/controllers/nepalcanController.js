@@ -5,30 +5,30 @@ const NepalcanSyncLog = require('../models/NepalcanSyncLog');
 
 const NEPLCCAN_API_BASE = 'https://commerce.thecanbrand.com/api';
 
-// Sync all Nepalcan data (orders + vendors) - super admin only
+// Sync all Nepalcan data (orders + vendors) - starts/resumes the unified
+// resumable pipeline in the background and returns immediately.
 exports.syncAllNepalcanData = async (req, res) => {
   try {
-    const { syncAllNepalcanData } = require('../services/nepalcanSyncService');
-    
-    console.log('[Full Sync Controller] Starting full sync...');
-    const result = await syncAllNepalcanData(req.user?._id);
-    console.log('[Full Sync Controller] Complete:', result);
-    
+    const { startSyncJob } = require('./syncController');
+    const result = await startSyncJob('full', { createdBy: req.user?._id || null });
+    console.log(`[Full Sync Controller] Background sync ${result.jobId} started=${result.started}`);
+
     res.status(200).json({
       status: 'success',
-      message: 'Full sync completed',
+      message: result.started ? 'Full sync started in background' : 'Full sync already running — resuming',
       data: {
-        success: result.success,
-        orders: result.orders.synced,
-        vendors: result.vendors.synced,
-        durationMs: result.durationMs
+        jobId: result.jobId,
+        status: result.status,
+        phase: result.phase,
+        started: result.started,
+        ...result
       }
     });
   } catch (err) {
     console.error('[Full Sync Controller] Error:', err);
-    res.status(err.response?.status || 500).json({
+    res.status(err.statusCode || err.response?.status || 500).json({
       status: 'fail',
-      message: err.response?.data?.message || err.message || 'Failed to sync all Nepalcan data',
+      message: err.response?.data?.message || err.message || 'Failed to start full sync',
       error: err.message
     });
   }

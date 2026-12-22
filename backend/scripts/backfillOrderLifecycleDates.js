@@ -56,11 +56,11 @@ const sameSecond = (a, b) => Math.abs(new Date(a) - new Date(b)) < 1000;
     else if (dates.deliveredAt) report.estimatedLegacyDates += 1;
 
     const set = { statusHistory: history };
-    for (const field of ['processingAt', 'shippedAt', 'deliveredAt', 'cancelledAt', 'returnedAt']) {
+    for (const field of ['confirmedAt', 'processingAt', 'shippedAt', 'deliveredAt', 'cancelledAt', 'returnedAt']) {
       if (dates[field]) set[field] = dates[field];
     }
     const changed = (dedupe && before.length !== history.length) ||
-      ['processingAt', 'shippedAt', 'deliveredAt', 'cancelledAt', 'returnedAt']
+      ['confirmedAt', 'processingAt', 'shippedAt', 'deliveredAt', 'cancelledAt', 'returnedAt']
         .some(field => dates[field] && (!order[field] || new Date(order[field]).getTime() !== new Date(dates[field]).getTime()));
     if (!changed) continue;
     report.changed += 1;

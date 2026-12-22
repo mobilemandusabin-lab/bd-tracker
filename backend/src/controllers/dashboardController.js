@@ -1956,39 +1956,21 @@ exports.getSyncStatus = async (req, res) => {
   }
 };
 
-// POST /dashboard/sync-all — create/claim SyncJob, return immediately. No sync execution here.
+// POST /dashboard/sync-all — start/resume unified pipeline in background, return immediately.
 exports.triggerFullSync = async (req, res) => {
   try {
     const syncType = req.body?.sync_type || 'full';
-    const allowed = ['full', 'nepalcan_orders', 'tracking', 'nepalcan_vendors', 'branches'];
+    const allowed = ['full', 'nepalcan_orders', 'details', 'tracking', 'ncm_portal', 'nepalcan_vendors', 'branches'];
     if (!allowed.includes(syncType)) return res.status(400).json({ status: 'fail', message: `Invalid sync_type. Use: ${allowed.join(', ')}` });
-    const now = new Date();
-    const phase = { full: 'orders', nepalcan_orders: 'orders', tracking: 'tracking', nepalcan_vendors: 'vendors', branches: 'branches' }[syncType];
-    const SyncJob = require('../models/SyncJob');
-    const existing = await SyncJob.findOne({ sync_type: syncType, status: { $in: ['pending', 'running', 'paused'] } }).lean();
-    if (existing) {
-      return res.status(200).json({ status: 'success', message: 'Sync already active', data: { jobId: existing._id, status: existing.status } });
-    }
-    try {
-      const job = await SyncJob.create({
-        sync_type: syncType, status: 'pending', total: 0, processed: 0, successful: 0, failed: 0,
-        batchSize: parseInt(process.env.SYNC_BATCH_SIZE) || 50,
-        current_page: 1, last_processed_id: null, cursor: null,
-        payload: { phase, pages: {}, totals: {}, phaseStats: {}, totalApi: null },
-        started_at: now, startedAt: now, last_heartbeat_at: now, lastProcessedAt: now,
-        created_by: req.user?._id || null, retry_count: 0
-      });
-      console.log(`[SYNC] Job ${job._id} created type=${syncType} by ${req.user?.email || 'admin'}`);
-      return res.status(201).json({ status: 'success', message: 'Sync job created', data: { jobId: job._id, status: 'pending' } });
-    } catch (e) {
-      if (e.code === 11000) { // lost race with another click — return the winner
-        const winner = await SyncJob.findOne({ sync_type: syncType, status: { $in: ['pending', 'running', 'paused'] } }).lean();
-        return res.status(200).json({ status: 'success', message: 'Sync already active', data: { jobId: winner?._id, status: winner?.status } });
-      }
-      throw e;
-    }
+    const { startSyncJob } = require('./syncController');
+    const result = await startSyncJob(syncType, { createdBy: req.user?._id || null });
+    return res.status(200).json({
+      status: 'success',
+      message: result.started ? 'Sync started' : 'Sync already active',
+      data: { jobId: result.jobId, status: result.status, started: result.started }
+    });
   } catch (err) {
-    res.status(500).json({ status: 'fail', message: err.message });
+    res.status(err.statusCode || 500).json({ status: 'fail', message: err.message });
   }
 };
 

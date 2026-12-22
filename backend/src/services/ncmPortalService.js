@@ -1,4 +1,5 @@
 const axios = require('axios');
+const { lifecycleFields, mergeStatusHistory } = require('../utils/orderLifecycle');
 
 const BASE = 'https://portal.nepalcanmove.com';
 const LOGIN_URL = `${BASE}/login/`;
@@ -56,11 +57,9 @@ const getCreds = () => {
   return { email, password };
 };
 
-const login = async (force = false) => {
-  if (!force && cachedSession && cachedSession.sessionid && (Date.now() - cachedAt) < SESSION_TTL_MS) {
-    return cachedSession;
-  }
+let loginInFlight = null;
 
+const doLogin = async () => {
   const jar = {};
   const loginPage = await axios.get(LOGIN_URL, {
     timeout: 30000,
@@ -116,13 +115,27 @@ const login = async (force = false) => {
   return jar;
 };
 
+// Coalesce concurrent logins so the batch workers do not race each other
+// through the portal login form when the session is cold or expires.
+const login = async (force = false) => {
+  if (!force && cachedSession && cachedSession.sessionid && (Date.now() - cachedAt) < SESSION_TTL_MS) {
+    return cachedSession;
+  }
+  if (loginInFlight) return loginInFlight;
+  loginInFlight = doLogin().finally(() => { loginInFlight = null; });
+  return loginInFlight;
+};
+
 const isLoginRedirect = (response) => {
   const finalUrl = response?.request?.res?.responseUrl || response?.config?.url || '';
   return /\/accounts\/login|\/login/.test(finalUrl);
 };
 
-const fetchOrderHtml = async (orderId, attempt = 0) => {
-  const jar = await login(attempt > 0);
+const fetchOrderHtml = async (orderId, attempt = 0, failedSessionAt = null) => {
+  // Only force a fresh login if another worker has not already refreshed the
+  // shared session since this request failed.
+  const jar = await login(attempt > 0 && cachedAt === failedSessionAt);
+  const sessionAt = cachedAt;
   const url = `${BASE}/accounts/staffs/order/${encodeURIComponent(orderId)}`;
   const res = await axios.get(url, {
     timeout: 30000,
@@ -137,11 +150,14 @@ const fetchOrderHtml = async (orderId, attempt = 0) => {
 
   const finalUrl = res.request?.res?.responseUrl || url;
   if (res.status === 302 || isLoginRedirect({ ...res, request: { res: { responseUrl: finalUrl } } })) {
-    if (attempt === 0) return fetchOrderHtml(orderId, 1);
+    if (attempt === 0) return fetchOrderHtml(orderId, 1, sessionAt);
     throw new Error('NCM session expired and re-login failed');
   }
   if (res.status >= 400) {
-    throw new Error(`NCM order fetch failed: ${res.status}`);
+    const err = new Error(`NCM order fetch failed: ${res.status}`);
+    err.status = res.status;
+    err.retryable = res.status === 429 || res.status >= 500;
+    throw err;
   }
   return { html: res.data || '', finalUrl };
 };
@@ -236,6 +252,17 @@ const parseRoute = (html) => {
 };
 
 const parseOrderPage = (html, orderId) => {
+  if (!html || typeof html !== 'string') {
+    throw new Error('NCM order page returned no HTML');
+  }
+  // Guard against maintenance/login/error pages being persisted as an empty
+  // portal snapshot. Real order pages contain at least one known widget.
+  const hasKnownMarkup = /class="(?:info-row|detail-card|route-branch|timeline-item)/i.test(html);
+  if (!hasKnownMarkup) {
+    const err = new Error('NCM order page returned unexpected content');
+    err.retryable = true;
+    throw err;
+  }
   const info = parseInfoRows(html);
   const route = parseRoute(html);
   const priceChangeLogs = parseSimpleLogCard(html, 'Price Change Logs');
@@ -261,11 +288,31 @@ const parseOrderPage = (html, orderId) => {
   };
 };
 
+const NCM_FETCH_RETRIES = Math.max(0, Math.min(parseInt(process.env.NCM_FETCH_RETRIES, 10) || 2, 5));
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
 const getOrderDetails = async (orderId) => {
-  const { html, finalUrl } = await fetchOrderHtml(orderId);
-  const parsed = parseOrderPage(html, orderId);
-  parsed.sourceUrl = finalUrl;
-  return parsed;
+  let lastError = null;
+  for (let attempt = 0; attempt <= NCM_FETCH_RETRIES; attempt++) {
+    try {
+      const { html, finalUrl } = await fetchOrderHtml(orderId);
+      const parsed = parseOrderPage(html, orderId);
+      parsed.sourceUrl = finalUrl;
+      return parsed;
+    } catch (err) {
+      lastError = err;
+      const status = err.status ?? err.response?.status;
+      const message = String(err.message || '');
+      const retryable = err.retryable ?? (
+        !message.includes('NCM login') &&
+        !message.includes('NCM_EMAIL') &&
+        (!status || status === 429 || status >= 500)
+      );
+      if (attempt >= NCM_FETCH_RETRIES || !retryable) throw err;
+      await sleep(400 * Math.pow(2, attempt));
+    }
+  }
+  throw lastError;
 };
 
 const toPortalUpdate = (parsed) => ({
@@ -303,7 +350,11 @@ const getOurWeight = (order) => {
     || null;
 };
 
-const syncOrderFromPortal = async (order, { allowedStatuses = ['Processing'], force = false } = {}) => {
+// NCM portal sync is for logistics/return states; Confirmed is a first-class
+// status now and can already carry external logistics IDs from tracking.
+const DEFAULT_PORTAL_STATUSES = ['Confirmed', 'Processing'];
+
+const syncOrderFromPortal = async (order, { allowedStatuses = DEFAULT_PORTAL_STATUSES, force = false } = {}) => {
   const NepalcanOrder = require('../models/NepalcanOrder');
   const promotedNcm = order.ncmManualOrderId
     || order.ncmOrderId
@@ -362,32 +413,80 @@ const syncOrderFromPortal = async (order, { allowedStatuses = ['Processing'], fo
   const hasTerminalReturn = allPortalSignals.some(s => s === 'return delivered' || s === 'rtv delivered' || s.includes('returned to vendor') || s.includes('return complete'));
   const isPortalDelivered = portalStatusNorm === 'delivered';
 
+  const now = new Date();
+
+  // Bulk callers can pass narrow projections; fetch the lifecycle fields only
+  // when the portal reports a state change and the caller did not load them.
+  let baseOrder = order;
+  const needsLifecycleFields = (hasReturnSignal || isPortalDelivered) && (
+    !Array.isArray(order.statusHistory) ||
+    order.totalAmount === undefined ||
+    order.customer === undefined ||
+    order.deliveredAt === undefined ||
+    order.isRTV === undefined
+  );
+  if (needsLifecycleFields) {
+    const fresh = await NepalcanOrder.findById(order._id)
+      .select('orderStatus statusHistory trackingData confirmedAt processingAt shippedAt deliveredAt cancelledAt returnedAt totalAmount customer rawData isRTV')
+      .lean();
+    if (fresh) baseOrder = { ...order, ...fresh };
+  }
+
+  let nextStatus = null;
   if (hasReturnSignal) {
     update.isRTV = true;
     if (isPortalDelivered || hasTerminalReturn) {
-      update.orderStatus = 'Return Delivered';
-      update.statusSource = 'logistics_api';
+      nextStatus = 'Return Delivered';
     } else if (allPortalSignals.some(s => s.includes('return processing') || s.includes('sent to vendor') || s.includes('return in progress'))) {
-      update.orderStatus = 'Return Processing';
-      update.statusSource = 'logistics_api';
+      nextStatus = 'Return Processing';
     } else {
       // Arrived at RETURN..., Returned to Warehouse, Dispatched to RETURN... etc.
-      update.orderStatus = 'Returning';
-      update.statusSource = 'logistics_api';
+      nextStatus = 'Returning';
     }
   } else if (isPortalDelivered) {
-    update.orderStatus = order.isRTV ? 'Return Delivered' : 'Delivered';
-    update.statusSource = 'logistics_api';
-    if (update.orderStatus === 'Delivered') update.deliveredAt = update.deliveredAt || new Date();
+    nextStatus = (order.isRTV || baseOrder.isRTV || order.rawData?.isRTV || baseOrder.rawData?.isRTV) ? 'Return Delivered' : 'Delivered';
   }
 
+  const statusChanged = Boolean(nextStatus && nextStatus !== order.orderStatus);
+
+  if (nextStatus) {
+    update.orderStatus = nextStatus;
+    update.statusSource = 'logistics_api';
+    const history = Array.isArray(baseOrder.statusHistory) ? baseOrder.statusHistory : [];
+    const merged = statusChanged
+      ? mergeStatusHistory(history, [{ status: nextStatus, timestamp: now, source: 'ncm_portal', accuracy: 'estimated' }])
+      : mergeStatusHistory(history);
+    if (statusChanged && merged.length) update.statusHistory = merged;
+    const lifecycle = lifecycleFields({
+      ...baseOrder,
+      orderStatus: nextStatus,
+      statusHistory: statusChanged ? merged : history
+    });
+    for (const field of ['confirmedAt', 'processingAt', 'shippedAt', 'deliveredAt', 'cancelledAt', 'returnedAt']) {
+      if (lifecycle[field]) update[field] = lifecycle[field];
+    }
+    if (nextStatus === 'Delivered' && !update.deliveredAt) update.deliveredAt = now;
+    if (nextStatus === 'Return Delivered' && !update.returnedAt) update.returnedAt = now;
+  }
+
+  const prevForStats = baseOrder && baseOrder.totalAmount !== undefined && baseOrder.customer !== undefined
+    ? baseOrder
+    : await NepalcanOrder.findById(order._id).select('orderStatus totalAmount customer deliveredAt').lean();
   await NepalcanOrder.updateOne({ _id: order._id }, { $set: update });
+  if (prevForStats) {
+    try {
+      const { applyOrderChanges } = require('./nepalcanOrderStatsService');
+      await applyOrderChanges([{ prev: prevForStats, next: { ...prevForStats, ...update } }]);
+    } catch (statsErr) {
+      console.error(`[NCM Portal Sync] stats update ${order.orderId}:`, statsErr.message);
+    }
+  }
   return { synced: true, portalId, update };
 };
 
-const syncProcessingOrdersFromPortal = async ({ limit = 50, delayMs = 0, force = false, staleMs = 60 * 60 * 1000, statuses = ['Processing'], concurrency = 5 } = {}) => {
+const syncProcessingOrdersFromPortal = async ({ limit = 50, delayMs = 0, force = false, staleMs = 60 * 60 * 1000, statuses = DEFAULT_PORTAL_STATUSES, concurrency = 5 } = {}) => {
   const NepalcanOrder = require('../models/NepalcanOrder');
-  const allowedStatuses = Array.isArray(statuses) && statuses.length ? statuses : ['Processing'];
+  const allowedStatuses = Array.isArray(statuses) && statuses.length ? statuses : DEFAULT_PORTAL_STATUSES;
   const externalIdFilter = {
     $or: [
       { ncmManualOrderId: { $nin: [null, ''] } },
@@ -421,13 +520,17 @@ const syncProcessingOrdersFromPortal = async ({ limit = 50, delayMs = 0, force =
         ]
       };
 
-  const orders = await NepalcanOrder.find(filter)
-    .select('_id orderId orderStatus ncmOrderId ncmManualOrderId nclOrderId ncmPortalSyncedAt isRTV ourWeight originBranch originBranchName destinationBranch destinationBranchName rawData.externalNonHeavyLogisticsId rawData.externalLogisticsOrderId rawData.weight detailData.externalNonHeavyLogisticsId detailData.externalLogisticsOrderId detailData.weight trackingData.externalNonHeavyLogisticsId trackingData.externalLogisticsOrderId trackingData.weight')
-    .sort({ ncmPortalSyncedAt: 1, _id: 1 })
-    .limit(limit)
-    .lean();
+  const [orders, eligibleTotal] = await Promise.all([
+    NepalcanOrder.find(filter)
+      .select('_id orderId orderStatus ncmOrderId ncmManualOrderId nclOrderId ncmPortalSyncedAt isRTV ourWeight originBranch originBranchName destinationBranch destinationBranchName statusHistory confirmedAt processingAt shippedAt deliveredAt cancelledAt returnedAt totalAmount customer rawData.externalNonHeavyLogisticsId rawData.externalLogisticsOrderId rawData.weight detailData.externalNonHeavyLogisticsId detailData.externalLogisticsOrderId detailData.weight trackingData.externalNonHeavyLogisticsId trackingData.externalLogisticsOrderId trackingData.weight')
+      .sort({ ncmPortalSyncedAt: 1, _id: 1 })
+      .limit(limit)
+      .lean(),
+    NepalcanOrder.countDocuments(filter)
+  ]);
 
-  const results = { total: orders.length, synced: 0, skipped: 0, failed: 0, errors: [] };
+  const results = { total: orders.length, eligibleTotal, synced: 0, skipped: 0, failed: 0, errors: [] };
+  const MAX_ERRORS = Math.max(1, Math.min(parseInt(process.env.NCM_SYNC_MAX_ERRORS, 10) || 50, 200));
   const maxWorkers = Math.max(1, Math.min(parseInt(concurrency) || 1, 10));
   let next = 0;
 
@@ -442,7 +545,9 @@ const syncProcessingOrdersFromPortal = async ({ limit = 50, delayMs = 0, force =
         else results.skipped++;
       } catch (err) {
         results.failed++;
-        results.errors.push({ orderId: order.orderId, portalId: order.ncmOrderId || order.nclOrderId, message: err.message });
+        if (results.errors.length < MAX_ERRORS) {
+          results.errors.push({ orderId: order.orderId, portalId: order.ncmManualOrderId || order.ncmOrderId || order.nclOrderId, message: err.message });
+        }
       }
       if (delayMs > 0) await new Promise((resolve) => setTimeout(resolve, delayMs));
     }
@@ -458,5 +563,6 @@ module.exports = {
   parseOrderPage,
   syncOrderFromPortal,
   syncProcessingOrdersFromPortal,
+  DEFAULT_PORTAL_STATUSES,
   clearSession: () => { cachedSession = null; cachedAt = 0; }
 };

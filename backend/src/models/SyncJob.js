@@ -9,7 +9,7 @@ const syncErrorSchema = new mongoose.Schema({
 const syncJobSchema = new mongoose.Schema({
   sync_type: {
     type: String,
-    enum: ['full', 'nepalcan_orders', 'tracking', 'nepalcan_vendors', 'branches'],
+    enum: ['full', 'nepalcan_orders', 'details', 'tracking', 'ncm_portal', 'nepalcan_vendors', 'branches'],
     default: 'full'
   },
   status: {
@@ -27,7 +27,7 @@ const syncJobSchema = new mongoose.Schema({
   current_page: { type: Number, default: 1 },
   last_processed_id: { type: String, default: null },
   payload: {
-    phase: { type: String, enum: ['orders', 'details', 'tracking', 'vendors', 'branches', 'done'], default: 'orders' },
+    phase: { type: String, enum: ['orders', 'details', 'tracking', 'ncm_portal', 'vendors', 'branches', 'done'], default: 'orders' },
     pages: { type: mongoose.Schema.Types.Mixed, default: {} },
     totals: { type: mongoose.Schema.Types.Mixed, default: {} },
     phaseStats: { type: mongoose.Schema.Types.Mixed, default: {} },
@@ -60,5 +60,13 @@ syncJobSchema.index(
 );
 syncJobSchema.index({ createdAt: -1 });
 syncJobSchema.index({ lease_until: 1 });
+// Keep recent sync history but automatically prune finished jobs after 30 days.
+syncJobSchema.index(
+  { completed_at: 1 },
+  {
+    expireAfterSeconds: 30 * 24 * 60 * 60,
+    partialFilterExpression: { status: { $in: ['completed', 'failed', 'cancelled'] } }
+  }
+);
 
 module.exports = mongoose.model('SyncJob', syncJobSchema);

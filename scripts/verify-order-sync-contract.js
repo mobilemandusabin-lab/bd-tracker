@@ -1,4 +1,6 @@
 const assert = require('assert');
+const fs = require('fs');
+const path = require('path');
 const {
   ORDER_CREATED_FETCH_DAYS,
   ORDERS_API_URL,
@@ -72,4 +74,41 @@ assert.deepStrictEqual(repeatedUpsert.filter, firstUpsert.filter);
 assert.strictEqual(firstUpsert.isNew, true);
 assert.strictEqual(NepalcanOrder.schema.path('orderId').options.unique, true, 'orderId must remain unique');
 
-console.log('ORDER_SYNC_CONTRACT_OK — endpoint, schema, pagination, rejection, and idempotence checks passed');
+// ── Manual sync routes return immediately and run in background ──────────
+const read = (relative) => fs.readFileSync(path.join(__dirname, '..', relative), 'utf8');
+const syncControllerSource = read('backend/src/controllers/syncController.js');
+const orderControllerSource = read('backend/src/controllers/nepalcanOrderController.js');
+const nepalcanControllerSource = read('backend/src/controllers/nepalcanController.js');
+const dashboardControllerSource = read('backend/src/controllers/dashboardController.js');
+const syncRoutesSource = read('backend/src/routes/syncRoutes.js');
+const orderRoutesSource = read('backend/src/routes/nepalcanOrderRoutes.js');
+const nepalcanRoutesSource = read('backend/src/routes/nepalcanRoutes.js');
+
+assert.match(orderControllerSource, /exports\.syncNepalcanOrders = async[\s\S]{0,900}startSyncJob\(/,
+  'POST /nepalcan-orders/sync must start/resume a background SyncJob');
+assert.doesNotMatch(orderControllerSource.slice(
+  orderControllerSource.indexOf('exports.syncNepalcanOrders'),
+  orderControllerSource.indexOf('const ORDER_LIST_PROJECTION')
+), /processOrdersPage|doBatch|runBatchWithHeartbeat/,
+  'manual order sync route must not run blocking batch work in-request');
+assert.match(nepalcanControllerSource, /exports\.syncAllNepalcanData = async[\s\S]{0,600}startSyncJob\('full'/,
+  'POST /nepalcan/sync-all must start the unified background pipeline');
+assert.doesNotMatch(nepalcanControllerSource, /exports\.syncAllNepalcanData = async[\s\S]{0,1500}(processOrdersPage|syncNepalcanOrders\()/,
+  'manual full sync route must not block on order syncing');
+assert.match(dashboardControllerSource, /exports\.triggerFullSync = async[\s\S]{0,800}startSyncJob\(syncType/,
+  'POST /dashboard/sync-all must start the unified background pipeline');
+assert.match(syncControllerSource, /const launchRunner = [\s\S]{0,900}setImmediate\(/,
+  'background runner must schedule work after the response returns');
+assert.match(syncControllerSource, /exports\.startSyncJob = async[\s\S]{0,1600}launchRunner\(/,
+  'startSyncJob must hand off to the background runner');
+assert.match(syncRoutesSource, /router\.post\('\/start', protect, syncController\.startSync\)/);
+assert.match(syncRoutesSource, /router\.get\('\/status'/);
+assert.match(syncRoutesSource, /router\.post\('\/cancel', protect, syncController\.cancelSync\)/);
+assert.match(orderRoutesSource, /router\.post\('\/sync', syncNepalcanOrders\)/);
+assert.match(nepalcanRoutesSource, /router\.post\('\/sync-all', nepalcanController\.syncAllNepalcanData\)/);
+
+// Event-based date basis must not narrow to the current status.
+assert.doesNotMatch(orderControllerSource, /baseQuery\.orderStatus\s*=\s*basisStatus/,
+  'dateBasis drilldowns are event-based, not current-status based');
+
+console.log('ORDER_SYNC_CONTRACT_OK — endpoint, schema, pagination, rejection, idempotence, timing basis, and background manual-route checks passed');

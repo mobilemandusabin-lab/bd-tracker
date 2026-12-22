@@ -1,4 +1,4 @@
-import { useState, useMemo, useEffect } from 'react';
+import { useState, useMemo, useEffect, useRef } from 'react';
 import { useSelector } from 'react-redux';
 import axios from 'axios';
 import {
@@ -21,6 +21,7 @@ const API_URL = import.meta.env.VITE_API_URL || '/api/v1';
 const STATUS_COLORS = {
   'Pending': '#fbbf24',
   'Hold': '#64748b',
+  'Confirmed': '#0ea5e9',
   'Processing': '#3b82f6',
   'Shipped': '#f59e0b',
   'Delivered': '#10b981',
@@ -68,32 +69,77 @@ const NepalcanSalesPage = () => {
   const [appliedRange, setAppliedRange] = useState({ start: '', end: '' });
   const [statsLoading, setStatsLoading] = useState(false);
   const [syncMsg, setSyncMsg] = useState(null);
+  const syncPollRef = useRef({ cancelled: false, running: false, jobId: null });
 
-  // ponytail: keep firing batches until the job reports done or we hit the
-  // safety cap (100 batches ≈ 5000 orders + full vendor sync). Each batch
-  // is <10s so this stays well inside a browser request timeout.
+  useEffect(() => () => {
+    if (syncPollRef.current) syncPollRef.current.cancelled = true;
+  }, []);
+
+  // Kick the unified resumable pipeline once, then poll /sync/status while the
+  // Render worker runs in the background (orders → tracking → NCM → details → vendors).
   const triggerSync = async () => {
+    if (syncPollRef.current?.running) return;
+    const poll = { cancelled: false, running: true, jobId: null };
+    syncPollRef.current = poll;
     setSyncing(true);
     setSyncMsg(null);
+    setError(null);
     try {
       const backendToken = localStorage.getItem('token');
       const headers = backendToken ? { 'Authorization': `Bearer ${backendToken}` } : {};
-      const MAX_BATCHES = 100;
-      for (let i = 0; i < MAX_BATCHES; i++) {
-        const res = await axios.post(`${API_URL}/nepalcan-orders/sync`, {}, { headers });
-        const d = res.data || {};
+      const syncBase = API_URL.replace('/v1', '');
+      const startRes = await axios.post(`${syncBase}/sync/start`, { sync_type: 'full' }, { headers });
+      if (poll.cancelled) return;
+      const jobId = startRes.data?.jobId;
+      if (!jobId) throw new Error(startRes.data?.error || 'Could not start sync');
+      poll.jobId = jobId;
+      setSyncMsg(startRes.data?.started ? 'Sync started — orders & tracking sync first…' : 'Sync already running — resuming…');
+      const MAX_POLLS = 450; // ~15 min at 2s; cron continues in background if closed
+      for (let i = 0; i < MAX_POLLS; i++) {
+        await new Promise(resolve => setTimeout(resolve, 2000));
+        if (poll.cancelled) return;
+        const statusRes = await axios.get(`${syncBase}/sync/status`, { params: { jobId }, headers });
+        if (poll.cancelled) return;
+        const d = statusRes.data || {};
         const pct = d.progress != null ? `${d.progress}%` : '';
-        setSyncMsg(d.message || `Syncing… ${pct} (${d.processed ?? 0}/${d.total ?? 0})`);
-        if (d.done || d.status === 'completed') break;
-        // If job is busy (another worker claimed it), wait a tick then retry
-        if (d.note === 'busy — next tick resumes') {
-          await new Promise(resolve => setTimeout(resolve, 1500));
+        const phase = d.phase ? ` · ${d.phase}` : '';
+        const state = d.status === 'completed' ? 'Completed' : d.status === 'failed' ? 'Failed' : d.status === 'cancelled' ? 'Cancelled' : 'Syncing';
+        setSyncMsg(`${state} ${pct}${phase} (${d.processed ?? 0}/${d.total ?? 0})`);
+        if (d.status === 'completed') break;
+        if (d.status === 'cancelled') return;
+        if (d.status === 'failed') {
+          const lastError = d.errors?.[d.errors.length - 1]?.message || 'Sync failed';
+          throw new Error(lastError);
         }
+        if (d.status === 'idle' && i > 2) break;
+        if (i === MAX_POLLS - 1) setSyncMsg('Still syncing in background — progress will update next refresh');
       }
-      await Promise.all([fetchOrders({ page }), fetchSummary(), fetchStats(), fetchSyncLog()]);
+      if (poll.cancelled) return;
+      await Promise.all([fetchOrders({ page }), fetchSummary(), fetchStats(), fetchSyncLog(), fetchSyncHistory()]);
     } catch (err) {
-      setError(err.response?.data?.message || 'Sync failed');
-    } finally { setSyncing(false); }
+      if (!poll.cancelled) setError(err.response?.data?.error || err.response?.data?.message || err.message || 'Sync failed');
+    } finally {
+      poll.running = false;
+      if (!poll.cancelled) setSyncing(false);
+    }
+  };
+
+  const cancelSync = async () => {
+    const poll = syncPollRef.current;
+    if (poll) {
+      poll.cancelled = true;
+      poll.running = false;
+    }
+    setSyncing(false);
+    try {
+      const backendToken = localStorage.getItem('token');
+      const headers = backendToken ? { 'Authorization': `Bearer ${backendToken}` } : {};
+      const syncBase = API_URL.replace('/v1', '');
+      await axios.post(`${syncBase}/sync/cancel`, poll?.jobId ? { jobId: poll.jobId } : {}, { headers });
+      setSyncMsg('Sync cancelled — background worker stopped');
+    } catch (err) {
+      setError(err.response?.data?.error || err.response?.data?.message || err.message || 'Failed to cancel sync');
+    }
   };
 
   const fetchSyncHistory = async () => {
@@ -330,6 +376,12 @@ const NepalcanSalesPage = () => {
             className="flex flex-1 sm:flex-none items-center justify-center gap-2 px-4 py-2.5 bg-red-600 border border-red-600 rounded-xl text-xs font-bold text-white hover:bg-red-700 transition-all disabled:opacity-50">
             <RefreshCw size={14} className={syncing ? 'animate-spin' : ''} /> {syncing ? 'Syncing...' : 'Sync Now'}
           </button>
+          {syncing && (
+            <button onClick={cancelSync}
+              className="flex flex-1 sm:flex-none items-center justify-center gap-2 px-4 py-2.5 bg-white border border-slate-200 rounded-xl text-xs font-bold text-slate-600 hover:bg-slate-50 transition-all">
+              <X size={14} /> Cancel
+            </button>
+          )}
           <button onClick={() => { fetchOrders({ page }); fetchSummary(); fetchStats(); fetchSyncLog(); }} disabled={loading}
             className="flex flex-1 sm:flex-none items-center justify-center gap-2 px-4 py-2.5 bg-white border border-slate-200 rounded-xl text-xs font-bold text-slate-600 hover:bg-slate-50 transition-all">
             <RefreshCw size={14} className={loading ? 'animate-spin' : ''} /> Refresh
@@ -390,7 +442,7 @@ const NepalcanSalesPage = () => {
             <StatCard icon={Package} label="Total Orders" value={dashboardMetrics.totalOrders} color="bg-blue-600" tooltip="Total number of orders synced from Nepalcan marketplace across all statuses." />
             <StatCard icon={DollarSign} label="Revenue" value={`NPR ${dashboardMetrics.totalRevenue.toLocaleString()}`} color="bg-emerald-600" tooltip="Sum of totalAmount for all orders with Delivered status only." />
             <StatCard icon={BarChart3} label="AOV" value={`NPR ${dashboardMetrics.aov.toLocaleString()}`} color="bg-purple-600" tooltip="Average Order Value = Total Revenue ÷ Number of Delivered orders." />
-            <StatCard icon={Truck} label="Processing" value={dashboardMetrics.processingOrders} color="bg-amber-600" tooltip="Orders currently in Pending or Processing status (not yet shipped or delivered)." />
+            <StatCard icon={Truck} label="Processing" value={dashboardMetrics.processingOrders} color="bg-amber-600" tooltip="Orders currently in Pending, Confirmed, or Processing status (not yet shipped or delivered)." />
             <StatCard icon={CheckCircle} label="Delivered" value={dashboardMetrics.deliveredOrders} color="bg-emerald-600" tooltip="Orders that have been successfully delivered to the customer." />
             <StatCard icon={Users} label="Customers" value={dashboardMetrics.uniqueCustomers} color="bg-red-600" tooltip="Count of unique customers with at least one non-cancelled order." />
           </div>
@@ -434,9 +486,24 @@ const NepalcanSalesPage = () => {
               )}
               <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 mb-3">
                 {[
-                  { label: 'Pending → Processing', value: nepalcanStats.averages?.pendingToProcessing, tooltip: 'Average time from order creation (Pending) to when vendor starts preparing (Processing). Calculated across all orders with both status entries in history.' },
-                  { label: 'Processing → Shipped', value: nepalcanStats.averages?.processingToDelivered, tooltip: 'Average time from Processing to Shipped status. Measures vendor preparation and handoff to logistics. Calculated from statusHistory timestamps.' },
-                  { label: 'Total Fulfillment', value: nepalcanStats.averages?.totalFulfillment, tooltip: 'Average total time from Pending to Delivered for completed orders. Only counts orders that reached Delivered status with both Pending and Delivered in history.' }
+                  {
+                    label: 'Pending → Confirmed',
+                    metric: nepalcanStats.timingAverages?.pendingToConfirmed,
+                    value: nepalcanStats.timingAverages?.pendingToConfirmed?.averageHours ?? nepalcanStats.averages?.pendingToConfirmed,
+                    tooltip: 'Average time from first Pending (or order creation) to first Confirmed event. Orders without a Confirmed event are excluded and counted below.'
+                  },
+                  {
+                    label: 'Confirmed → Delivered',
+                    metric: nepalcanStats.timingAverages?.confirmedToDelivered,
+                    value: nepalcanStats.timingAverages?.confirmedToDelivered?.averageHours ?? nepalcanStats.averages?.confirmedToDelivered,
+                    tooltip: 'Average time from first Confirmed to first Delivered. Legacy orders missing a Confirmed event are excluded with sample counts surfaced below.'
+                  },
+                  {
+                    label: 'Total Fulfillment',
+                    metric: nepalcanStats.timingAverages?.pendingToDelivered,
+                    value: nepalcanStats.timingAverages?.pendingToDelivered?.averageHours ?? nepalcanStats.averages?.pendingToDelivered ?? nepalcanStats.averages?.totalFulfillment,
+                    tooltip: 'Average total time from first Pending (or order creation) to first Delivered. Independent of adjacent statusHistory pairs.'
+                  }
                 ].map((item) => (
                   <div key={item.label} className="p-4 bg-red-50 rounded-xl text-center group relative cursor-help">
                     <div className="absolute -top-2 left-1/2 -translate-x-1/2 -translate-y-full opacity-0 group-hover:opacity-100 transition-opacity pointer-events-none z-10">
@@ -447,9 +514,18 @@ const NepalcanSalesPage = () => {
                     </div>
                     <p className="text-[10px] font-bold text-red-400 uppercase mb-1">{item.label}</p>
                     <p className="text-2xl font-extrabold text-red-600">{formatDuration(item.value)}</p>
+                    <p className="text-[9px] font-bold text-red-400/70 mt-1">
+                      n={item.metric?.sampleSize ?? 0}
+                      {item.metric?.estimatedSampleSize > 0 ? ` · ${item.metric.estimatedSampleSize} estimated` : ''}
+                    </p>
                   </div>
                 ))}
               </div>
+              {nepalcanStats.timingCoverage?.deliveredMissingConfirmed > 0 && (
+                <p className="text-[10px] font-bold text-amber-600 bg-amber-50 border border-amber-100 rounded-lg px-3 py-2 mb-3">
+                  {nepalcanStats.timingCoverage.deliveredMissingConfirmed} legacy delivered order(s) have no Confirmed event and are excluded from Confirmed timing metrics. Run the confirmedAt backfill to include historical rows.
+                </p>
+              )}
               {Object.entries(nepalcanStats.averages || {}).filter(([key]) => key.includes('_to_')).length > 0 && (
                 <div className="grid grid-cols-2 lg:grid-cols-4 gap-2">
                   {Object.entries(nepalcanStats.averages)
@@ -586,7 +662,7 @@ const NepalcanSalesPage = () => {
                     </button>
                     <div className="text-right shrink-0">
                       <p className="text-sm font-extrabold text-slate-900">NPR {order.totalAmount?.toLocaleString() || 0}</p>
-                      <span className={`inline-flex mt-1 px-2 py-0.5 rounded-full text-[9px] font-bold uppercase ${order.orderStatus === 'Delivered' ? 'bg-emerald-100 text-emerald-700' : order.orderStatus === 'Processing' ? 'bg-blue-100 text-blue-700' : order.orderStatus === 'Shipped' ? 'bg-amber-100 text-amber-700' : order.orderStatus === 'Cancelled' ? 'bg-red-100 text-red-700' : order.orderStatus === 'Returned' ? 'bg-violet-100 text-violet-700' : 'bg-slate-100 text-slate-600'}`}>{order.orderStatus || 'Unknown'}</span>
+                      <span className={`inline-flex mt-1 px-2 py-0.5 rounded-full text-[9px] font-bold uppercase ${order.orderStatus === 'Delivered' ? 'bg-emerald-100 text-emerald-700' : order.orderStatus === 'Confirmed' ? 'bg-sky-100 text-sky-700' : order.orderStatus === 'Processing' ? 'bg-blue-100 text-blue-700' : order.orderStatus === 'Shipped' ? 'bg-amber-100 text-amber-700' : order.orderStatus === 'Cancelled' ? 'bg-red-100 text-red-700' : order.orderStatus === 'Returned' ? 'bg-violet-100 text-violet-700' : 'bg-slate-100 text-slate-600'}`}>{order.orderStatus || 'Unknown'}</span>
                     </div>
                   </div>
                   <div className="grid grid-cols-2 gap-2 text-[10px]">
@@ -630,7 +706,7 @@ const NepalcanSalesPage = () => {
                       <td className="px-4 py-3 text-sm text-slate-600">{order.customer || 'N/A'}</td>
                       <td className="px-4 py-3 text-sm text-slate-600">{order.vendor || 'N/A'}</td>
                       <td className="px-4 py-3">
-                        <span className={`px-2 py-0.5 rounded-full text-[10px] font-bold uppercase ${order.orderStatus === 'Delivered' ? 'bg-emerald-100 text-emerald-700' : order.orderStatus === 'Processing' ? 'bg-blue-100 text-blue-700' : order.orderStatus === 'Shipped' ? 'bg-amber-100 text-amber-700' : order.orderStatus === 'Cancelled' ? 'bg-red-100 text-red-700' : order.orderStatus === 'Returned' ? 'bg-violet-100 text-violet-700' : 'bg-slate-100 text-slate-600'}`}>{order.orderStatus || 'Unknown'}</span>
+                        <span className={`px-2 py-0.5 rounded-full text-[10px] font-bold uppercase ${order.orderStatus === 'Delivered' ? 'bg-emerald-100 text-emerald-700' : order.orderStatus === 'Confirmed' ? 'bg-sky-100 text-sky-700' : order.orderStatus === 'Processing' ? 'bg-blue-100 text-blue-700' : order.orderStatus === 'Shipped' ? 'bg-amber-100 text-amber-700' : order.orderStatus === 'Cancelled' ? 'bg-red-100 text-red-700' : order.orderStatus === 'Returned' ? 'bg-violet-100 text-violet-700' : 'bg-slate-100 text-slate-600'}`}>{order.orderStatus || 'Unknown'}</span>
                       </td>
                       <td className="px-4 py-3">
                         <span className={`px-2 py-0.5 rounded-full text-[10px] font-bold uppercase ${order.paymentStatus === 'Paid' || order.paymentStatus === 'Completed' ? 'bg-emerald-100 text-emerald-700' : order.paymentStatus === 'Pending' ? 'bg-amber-100 text-amber-700' : 'bg-slate-100 text-slate-600'}`}>{order.paymentStatus || 'Unknown'}</span>
@@ -708,7 +784,7 @@ const NepalcanSalesPage = () => {
                       return (
                         <div key={i}>
                           <div className={`flex items-start gap-3 p-3 rounded-xl ${i === 0 ? 'bg-red-50 ring-1 ring-red-200' : 'bg-slate-50'}`}>
-                            <div className={`w-3 h-3 rounded-full mt-1.5 shrink-0 ${entry.status === 'Delivered' ? 'bg-emerald-500' : entry.status === 'Processing' ? 'bg-blue-500' : entry.status === 'Shipped' ? 'bg-amber-500' : entry.status === 'Returned' ? 'bg-violet-500' : 'bg-slate-400'}`} />
+                            <div className={`w-3 h-3 rounded-full mt-1.5 shrink-0 ${entry.status === 'Delivered' ? 'bg-emerald-500' : entry.status === 'Confirmed' ? 'bg-sky-500' : entry.status === 'Processing' ? 'bg-blue-500' : entry.status === 'Shipped' ? 'bg-amber-500' : entry.status === 'Returned' ? 'bg-violet-500' : 'bg-slate-400'}`} />
                             <div className="flex-1">
                               <div className="flex items-center justify-between">
                                 <span className="text-xs font-bold text-slate-900 uppercase">{entry.status}</span>

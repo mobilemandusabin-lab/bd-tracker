@@ -22,7 +22,7 @@ import {
 const NEPALI_DOW = { Sun: NEPALI_WEEKDAYS[0], Mon: NEPALI_WEEKDAYS[1], Tue: NEPALI_WEEKDAYS[2], Wed: NEPALI_WEEKDAYS[3], Thu: NEPALI_WEEKDAYS[4], Fri: NEPALI_WEEKDAYS[5], Sat: NEPALI_WEEKDAYS[6] };
 
 const RED_GRADIENT = ['#DC2626', '#EF4444', '#F87171', '#FCA5A5', '#FECACA', '#FEE2E2', '#FECDD3', '#FBD38D', '#F6AD55', '#ED8936'];
-const STATUS_COLORS = { Pending: '#fbbf24', Hold: '#64748b', Processing: '#3b82f6', Shipped: '#f59e0b', Delivered: '#10b981', Cancelled: '#ef4444', Returned: '#8b5cf6' };
+const STATUS_COLORS = { Pending: '#fbbf24', Hold: '#64748b', Confirmed: '#0ea5e9', Processing: '#3b82f6', Shipped: '#f59e0b', Delivered: '#10b981', Cancelled: '#ef4444', Returned: '#8b5cf6' };
 
 // ─── Helpers (BS dates throughout) ────────────────────────────────
 const formatRs = (amount) => `Rs. ${(amount || 0).toLocaleString()}`;
@@ -127,9 +127,20 @@ const ComparisonBadge = ({ current, prev, format }) => {
 };
 
 // ─── Drill-Down Modal ───────────────────────────────────────────
+const DRILLDOWN_DATE_BASIS = {
+  created: { field: 'createdAt', label: 'Placed' },
+  confirmed: { field: 'confirmedAt', label: 'Confirmed' },
+  processing: { field: 'processingAt', label: 'Processing' },
+  shipped: { field: 'shippedAt', label: 'Shipped' },
+  delivered: { field: 'deliveredAt', label: 'Delivered' },
+  returned: { field: 'returnedAt', label: 'Returned' },
+  cancelled: { field: 'cancelledAt', label: 'Cancelled' }
+};
+
 const DrilldownModal = ({ isOpen, onClose, title, subtitle, icon: Icon, filters, token }) => {
   const [orders, setOrders] = useState([]);
   const [loading, setLoading] = useState(true);
+  const dateMeta = DRILLDOWN_DATE_BASIS[filters.dateBasis] || DRILLDOWN_DATE_BASIS.created;
 
   useEffect(() => {
     if (!isOpen) return;
@@ -206,7 +217,7 @@ const DrilldownModal = ({ isOpen, onClose, title, subtitle, icon: Icon, filters,
             <div className="text-center py-12"><Package size={32} className="text-slate-200 mx-auto mb-2" /><p className="text-xs font-bold text-slate-400">No orders found</p></div>
           ) : (
             <div className="space-y-2">
-              {orders.sort((a, b) => new Date(b[filters.dateBasis === 'delivered' ? 'deliveredAt' : filters.dateBasis === 'returned' ? 'returnedAt' : 'createdAt'] || 0) - new Date(a[filters.dateBasis === 'delivered' ? 'deliveredAt' : filters.dateBasis === 'returned' ? 'returnedAt' : 'createdAt'] || 0)).map(order => (
+              {orders.sort((a, b) => new Date(b[dateMeta.field] || 0) - new Date(a[dateMeta.field] || 0)).map(order => (
                 <Link key={order.orderId} to={`/nepalcan-sales/${order.orderId}`}
                   className="flex items-center justify-between p-3 bg-slate-50 rounded-xl hover:bg-red-50/30 transition-colors group"
                   onClick={onClose}>
@@ -220,9 +231,9 @@ const DrilldownModal = ({ isOpen, onClose, title, subtitle, icon: Icon, filters,
                     </div>
                     <p className="text-[11px] text-slate-500 truncate">{order.customer || 'Unknown'} &middot; {order.vendor || 'No vendor'}</p>
                     <p className="text-[10px] text-slate-400 mt-0.5">
-                      {filters.dateBasis === 'delivered' ? 'Delivered' : filters.dateBasis === 'returned' ? 'Returned' : 'Placed'}: {' '}
+                      {dateMeta.label}: {' '}
                       {(() => {
-                        const eventDate = filters.dateBasis === 'delivered' ? order.deliveredAt : filters.dateBasis === 'returned' ? order.returnedAt : order.createdAt;
+                        const eventDate = order[dateMeta.field];
                         return eventDate ? formatNepaliDateTime(eventDate) : 'Date not recorded';
                       })()}
                     </p>
@@ -568,13 +579,15 @@ const NepalcanAnalyticsPage = ({ embedded }) => {
             </p>
           )}
           {dailyData.summary && (
-            <div className="grid grid-cols-2 lg:grid-cols-5 gap-3 mb-4">
+            <div className="grid grid-cols-2 lg:grid-cols-6 gap-3 mb-4">
               <MetricCard icon={Package} label="Orders Placed" value={dailyData.summary.orders}
                 subValue={`${dailyData.days.length} days in range${dailyData.summary.cancelledOrders ? ` · +${dailyData.summary.cancelledOrders} cancelled` : ''}`} />
               <MetricCard icon={DollarSign} label="Placed Value" value={formatRs(dailyData.summary.revenue)}
                 subValue={`Delivered net: ${formatRs(dailyData.summary.deliveredRevenue)}`} />
               <MetricCard icon={BarChart3} label="AOV" value={formatRs(dailyData.summary.orders ? Math.round(dailyData.summary.revenue / dailyData.summary.orders) : 0)}
                 subValue={`Delivered: ${formatRs(dailyData.summary.deliveredOrders ? Math.round(dailyData.summary.deliveredRevenue / dailyData.summary.deliveredOrders) : 0)}`} />
+              <MetricCard icon={Clock} label="Confirmed Events" value={dailyData.summary.confirmedEventOrders || 0}
+                subValue="Counted on confirmed date" />
               <MetricCard icon={Truck} label="Delivery Events" value={dailyData.summary.deliveredOrders}
                 subValue="Counted on delivered date" />
               <MetricCard icon={RotateCcw} label="Return Events" value={dailyData.summary.returnedOrders}
@@ -630,7 +643,7 @@ const NepalcanAnalyticsPage = ({ embedded }) => {
               <table className="w-full">
                 <thead className="sticky top-0 bg-slate-50">
                   <tr className="border-b border-slate-100">
-                    {['Date', 'Placed', 'Placed Value', 'AOV', 'Delivered Events', 'Return Events', 'Customers'].map(h => (
+                    {['Date', 'Placed', 'Placed Value', 'AOV', 'Confirmed Events', 'Delivered Events', 'Return Events', 'Customers'].map(h => (
                       <th key={h} className="px-4 py-2.5 text-left text-[10px] font-bold text-slate-400 uppercase tracking-widest whitespace-nowrap">{h}</th>
                     ))}
                   </tr>
@@ -642,6 +655,7 @@ const NepalcanAnalyticsPage = ({ embedded }) => {
                       <td className="px-4 py-2.5 text-xs font-bold text-slate-700">{d.orders}</td>
                       <td className="px-4 py-2.5 text-xs font-extrabold text-slate-900 whitespace-nowrap">{formatRs(d.revenue)}</td>
                       <td className="px-4 py-2.5 text-xs text-slate-500 whitespace-nowrap">{formatRs(d.avgOrderValue)}</td>
+                      <td className="px-4 py-2.5 text-xs font-bold text-sky-600">{d.confirmedEventOrders || 0}</td>
                       <td className="px-4 py-2.5 text-xs font-bold text-emerald-600">{d.deliveredOrders}</td>
                       <td className="px-4 py-2.5 text-xs font-bold text-violet-600">{d.returnedOrders}</td>
                       <td className="px-4 py-2.5 text-xs text-slate-500">{d.uniqueCustomers}</td>
@@ -713,13 +727,19 @@ const NepalcanAnalyticsPage = ({ embedded }) => {
 
       {/* ── Selected Month Summary ──────────────────────── */}
       {activeTab === 'monthly' && current && (
-        <div className="grid grid-cols-2 lg:grid-cols-4 gap-3">
+        <div className="grid grid-cols-2 lg:grid-cols-5 gap-3">
           <MetricCard icon={Package} label="Orders Placed" value={current.totalOrders}
             subValue={`${current.deliveredOrders} delivered events · ${current.returnedOrders} returned events`}
             tooltip={`Orders created in ${monthLabel(current)}. Delivery and return figures use the dates those events occurred.`}
             trend={compare ? pctChange(current.totalOrders, compare.totalOrders) : null}
             trendLabel={compare ? `vs ${monthLabel(compare)}` : null}
             onClick={() => openDrilldown(`${monthLabel(current)} - All Orders`, 'Every order placed this month', Package, getMonthRange(current))} />
+          <MetricCard icon={Clock} label="Confirmed Events" value={current.confirmedEventOrders || 0}
+            subValue="Counted on confirmed date"
+            tooltip={`${current.confirmedEventOrders || 0} orders were confirmed during ${monthLabel(current)}, independent of placement month`}
+            trend={compare ? pctChange(current.confirmedEventOrders || 0, compare.confirmedEventOrders || 0) : null}
+            trendLabel={compare ? `vs ${compare.confirmedEventOrders || 0} last period` : null}
+            onClick={() => openDrilldown(`${monthLabel(current)} - Confirmed Events`, 'Orders with a Confirmed event in this month', Clock, { ...getMonthRange(current), dateBasis: 'confirmed' })} />
           <MetricCard icon={DollarSign} label="Delivered Net" value={formatRs(current.deliveredRevenue)}
             subValue={`Placed value: ${formatRs(current.totalRevenue)} · AOV: ${formatRs(current.avgOrderValue)}`}
             tooltip={`Revenue from orders delivered in ${monthLabel(current)}; placed value excludes cancelled orders`}
@@ -745,10 +765,10 @@ const NepalcanAnalyticsPage = ({ embedded }) => {
         <div className="rounded-2xl border border-blue-100 bg-blue-50/70 px-4 py-3 text-[11px] text-blue-800">
           <p className="font-extrabold uppercase tracking-widest text-blue-700 mb-1">Status at the end of {monthLabel(current)}</p>
           <p>
-            {current.monthEndDeliveredOrders || 0} delivered + {current.monthEndReturnedOrders || 0} returned + {current.monthEndCancelledOrders || 0} cancelled + {current.monthEndShippedOrders || 0} shipped + {current.monthEndProcessingOrders || 0} processing + {current.monthEndPendingOrders || 0} pending + {current.monthEndHoldOrders || 0} hold + {current.monthEndUnknownOrders || 0} unknown = <strong>{current.totalOrders || 0} orders placed in {monthLabel(current)}</strong>.
+            {current.monthEndDeliveredOrders || 0} delivered + {current.monthEndReturnedOrders || 0} returned + {current.monthEndCancelledOrders || 0} cancelled + {current.monthEndShippedOrders || 0} shipped + {current.monthEndProcessingOrders || 0} processing + {current.monthEndConfirmedOrders || 0} confirmed + {current.monthEndPendingOrders || 0} pending + {current.monthEndHoldOrders || 0} hold + {current.monthEndUnknownOrders || 0} unknown = <strong>{current.totalOrders || 0} orders placed in {monthLabel(current)}</strong>.
           </p>
           <p className="mt-1 text-blue-700/80">
-            Events during {monthLabel(current)}: {current.processingEventOrders || 0} entered processing · {current.shippedEventOrders || 0} shipped · {current.deliveredOrders || 0} delivered · {current.returnedOrders || 0} returned.
+            Events during {monthLabel(current)}: {current.confirmedEventOrders || 0} confirmed · {current.processingEventOrders || 0} entered processing · {current.shippedEventOrders || 0} shipped · {current.deliveredOrders || 0} delivered · {current.returnedOrders || 0} returned.
           </p>
           <p className="mt-1 text-blue-700/80">The snapshot uses the last recorded status on the final Nepali date of the selected month. Orders without a usable timeline remain Unknown instead of being incorrectly forced into Processing.</p>
         </div>
@@ -820,6 +840,7 @@ const NepalcanAnalyticsPage = ({ embedded }) => {
                 { label: 'Delivered', count: current.monthEndDeliveredOrders, color: '#10b981' },
                 { label: 'Shipped', count: current.monthEndShippedOrders, color: '#f59e0b' },
                 { label: 'Processing', count: current.monthEndProcessingOrders, color: '#3b82f6' },
+                { label: 'Confirmed', count: current.monthEndConfirmedOrders, color: '#0ea5e9' },
                 { label: 'Hold', count: current.monthEndHoldOrders, color: '#64748b' },
                 { label: 'Pending', count: current.monthEndPendingOrders, color: '#fbbf24' },
                 { label: 'Returned', count: current.monthEndReturnedOrders, color: '#8b5cf6' },
@@ -929,9 +950,10 @@ const NepalcanAnalyticsPage = ({ embedded }) => {
 
       {/* ── Vendor Processing Time Performance ──────────── */}
       {activeTab === 'monthly' && analyticsData?.vendorProcessingTime && (
-        <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+        <div className="space-y-3">
+        <div className="grid grid-cols-1 lg:grid-cols-3 gap-4">
           {/* Best & Worst Processing Time */}
-          <SectionCard title="Processing Time (Pending → Processing)" icon={Timer} badge="Avg hours">
+          <SectionCard title="Processing Time (Pending → Confirmed)" icon={Timer} badge="Avg hours">
             <div className="grid grid-cols-2 gap-4">
               {/* Best */}
               <div>
@@ -945,7 +967,7 @@ const NepalcanAnalyticsPage = ({ embedded }) => {
                   ) : (
                     analyticsData.vendorProcessingTime.bestProcessing.map((v, i) => (
                       <button key={v.vendor}
-                        onClick={() => openDrilldown(`${v.vendor} - Orders`, `${formatHours(v.avgProcessingHours)} avg processing · ${v.ordersWithProcessingData} orders`, Timer, { vendor: v.vendor })}
+                        onClick={() => openDrilldown(`${v.vendor} - Orders`, `${formatHours(v.avgProcessingHours)} avg pending → confirmed · ${v.ordersWithProcessingData} orders`, Timer, { vendor: v.vendor })}
                         className="w-full flex items-center justify-between p-2.5 bg-emerald-50/50 rounded-xl border border-emerald-100 hover:bg-emerald-100/50 transition-colors text-left group">
                         <div className="flex items-center gap-2 min-w-0">
                           <span className="w-5 h-5 rounded-md flex items-center justify-center text-[9px] font-extrabold bg-emerald-600 text-white shrink-0">{i + 1}</span>
@@ -970,7 +992,7 @@ const NepalcanAnalyticsPage = ({ embedded }) => {
                   ) : (
                     analyticsData.vendorProcessingTime.worstProcessing.map((v, i) => (
                       <button key={v.vendor}
-                        onClick={() => openDrilldown(`${v.vendor} - Orders`, `${formatHours(v.avgProcessingHours)} avg processing · ${v.ordersWithProcessingData} orders`, Timer, { vendor: v.vendor })}
+                        onClick={() => openDrilldown(`${v.vendor} - Orders`, `${formatHours(v.avgProcessingHours)} avg pending → confirmed · ${v.ordersWithProcessingData} orders`, Timer, { vendor: v.vendor })}
                         className="w-full flex items-center justify-between p-2.5 bg-red-50/50 rounded-xl border border-red-100 hover:bg-red-100/50 transition-colors text-left group">
                         <div className="flex items-center gap-2 min-w-0">
                           <span className="w-5 h-5 rounded-md flex items-center justify-center text-[9px] font-extrabold bg-red-600 text-white shrink-0">{i + 1}</span>
@@ -1041,12 +1063,71 @@ const NepalcanAnalyticsPage = ({ embedded }) => {
             </div>
             <p className="text-[10px] text-slate-300 mt-3 text-center">Click any vendor to see their delivered orders</p>
           </SectionCard>
+
+          {/* Best & Worst Confirmed -> Delivered */}
+          <SectionCard title="Confirmed → Delivered" icon={Truck} badge="Avg hours">
+            <div className="grid grid-cols-2 gap-4">
+              <div>
+                <div className="flex items-center gap-2 mb-3">
+                  <Award size={14} className="text-emerald-600" />
+                  <p className="text-[10px] font-bold text-emerald-600 uppercase tracking-wider">Fastest</p>
+                </div>
+                <div className="space-y-2">
+                  {(analyticsData.vendorProcessingTime.bestConfirmedToDelivered || []).length === 0 ? (
+                    <p className="text-xs text-slate-400 italic">No data</p>
+                  ) : (
+                    analyticsData.vendorProcessingTime.bestConfirmedToDelivered.map((v, i) => (
+                      <button key={v.vendor}
+                        onClick={() => openDrilldown(`${v.vendor} - Delivered Orders`, `${formatHours(v.avgConfirmedToDeliveredHours)} avg confirmed → delivered · ${v.ordersWithConfirmedToDeliveredData} orders`, Truck, { vendor: v.vendor, status: 'Delivered' })}
+                        className="w-full flex items-center justify-between p-2.5 bg-emerald-50/50 rounded-xl border border-emerald-100 hover:bg-emerald-100/50 transition-colors text-left group">
+                        <div className="flex items-center gap-2 min-w-0">
+                          <span className="w-5 h-5 rounded-md flex items-center justify-center text-[9px] font-extrabold bg-emerald-600 text-white shrink-0">{i + 1}</span>
+                          <span className="text-[11px] font-bold text-slate-900 truncate group-hover:text-emerald-700 transition-colors">{v.vendor}</span>
+                        </div>
+                        <span className="text-[11px] font-extrabold text-emerald-700 shrink-0">{formatHours(v.avgConfirmedToDeliveredHours)}</span>
+                      </button>
+                    ))
+                  )}
+                </div>
+              </div>
+              <div>
+                <div className="flex items-center gap-2 mb-3">
+                  <AlertOctagon size={14} className="text-red-600" />
+                  <p className="text-[10px] font-bold text-red-600 uppercase tracking-wider">Slowest</p>
+                </div>
+                <div className="space-y-2">
+                  {(analyticsData.vendorProcessingTime.worstConfirmedToDelivered || []).length === 0 ? (
+                    <p className="text-xs text-slate-400 italic">No data</p>
+                  ) : (
+                    analyticsData.vendorProcessingTime.worstConfirmedToDelivered.map((v, i) => (
+                      <button key={v.vendor}
+                        onClick={() => openDrilldown(`${v.vendor} - Delivered Orders`, `${formatHours(v.avgConfirmedToDeliveredHours)} avg confirmed → delivered · ${v.ordersWithConfirmedToDeliveredData} orders`, Truck, { vendor: v.vendor, status: 'Delivered' })}
+                        className="w-full flex items-center justify-between p-2.5 bg-red-50/50 rounded-xl border border-red-100 hover:bg-red-100/50 transition-colors text-left group">
+                        <div className="flex items-center gap-2 min-w-0">
+                          <span className="w-5 h-5 rounded-md flex items-center justify-center text-[9px] font-extrabold bg-red-600 text-white shrink-0">{i + 1}</span>
+                          <span className="text-[11px] font-bold text-slate-900 truncate group-hover:text-red-700 transition-colors">{v.vendor}</span>
+                        </div>
+                        <span className="text-[11px] font-extrabold text-red-700 shrink-0">{formatHours(v.avgConfirmedToDeliveredHours)}</span>
+                      </button>
+                    ))
+                  )}
+                </div>
+              </div>
+            </div>
+            <p className="text-[10px] text-slate-300 mt-3 text-center">Click any vendor to see their delivered orders</p>
+          </SectionCard>
+        </div>
+        {analyticsData.orderTiming?.coverage?.deliveredMissingConfirmed > 0 && (
+          <p className="text-[10px] font-bold text-amber-600 bg-amber-50 border border-amber-100 rounded-xl px-4 py-2">
+            {analyticsData.orderTiming.coverage.deliveredMissingConfirmed} legacy delivered order(s) have no Confirmed event and are excluded from Confirmed-based averages (samples shown per vendor).
+          </p>
+        )}
         </div>
       )}
 
       {/* ── Processing Time Distribution ────────────────── */}
       {activeTab === 'monthly' && analyticsData?.processingTimeDistribution && (
-        <SectionCard title="Processing Time Distribution" icon={BarChart3} badge="All orders">
+        <SectionCard title="Fulfillment Time Distribution" icon={BarChart3} badge="Pending → Delivered">
           <div className="h-[250px]">
             <ResponsiveContainer width="100%" height="100%">
               <BarChart data={analyticsData.processingTimeDistribution} barSize={48}>
@@ -1066,7 +1147,7 @@ const NepalcanAnalyticsPage = ({ embedded }) => {
               </BarChart>
             </ResponsiveContainer>
           </div>
-          <p className="text-[10px] text-slate-300 mt-3 text-center">How long orders take from Pending to Processing</p>
+          <p className="text-[10px] text-slate-300 mt-3 text-center">How long orders take from first Pending to first Delivered</p>
         </SectionCard>
       )}
 
@@ -1119,7 +1200,9 @@ const NepalcanAnalyticsPage = ({ embedded }) => {
                     <div className="bg-white/95 backdrop-blur-sm px-4 py-3 rounded-xl shadow-xl border border-slate-100">
                       <p className="font-extrabold text-sm text-slate-900">{d.vendor}</p>
                       <p className="text-xs text-slate-500 mt-1">Return rate: {d.returnRate}%</p>
-                      <p className="text-xs text-slate-500">Processing: {formatHours(d.avgProcessingHours)}</p>
+                      <p className="text-xs text-slate-500">Pending → Confirmed: {formatHours(d.avgProcessingHours)}</p>
+                      <p className="text-xs text-slate-500">Confirmed → Delivered: {formatHours(d.avgConfirmedToDeliveredHours)}</p>
+                      <p className="text-xs text-slate-500">Pending → Delivered: {formatHours(d.avgFulfillmentHours)}</p>
                       <p className="text-xs text-slate-500">{d.totalOrders} orders · {formatRs(d.totalRevenue)}</p>
                     </div>
                   );

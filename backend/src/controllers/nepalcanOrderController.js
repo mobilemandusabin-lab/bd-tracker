@@ -14,6 +14,7 @@ const {
   statusDateField,
   statusAt
 } = require('../utils/orderLifecycle');
+const { computeOrderTimings, summarizeTimings } = require('../utils/orderTiming');
 const { applyOrderChange, getOrderSummary, rebuildOrderStats } = require('../services/nepalcanOrderStatsService');
 
 const API_BASE = 'https://commerce.thecanbrand.com/api';
@@ -54,19 +55,27 @@ const bsMonthAdRange = (y, mIdx0) => {
 };
 const bsMonthBounds = (y, mIdx0) => { const { start, end } = bsMonthAdRange(y, mIdx0); return { start: nptDayStart(start), end: nptDayEnd(end) }; };
 
-// Sync Nepalcan orders — one resumable batch per call (ponytail: reuses SyncJob,
-// the old blocking syncNepalcanOrders never survives Hobby 10s). Hit repeatedly
-// via kick cron or the Refresh button until done:true.
+// Sync Nepalcan orders — start/resume the unified resumable pipeline in the
+// background (orders → tracking → NCM → details → vendors) and return at once.
+// The Sales page polls /sync/status; external cron hits /api/cron/sync.
 exports.syncNepalcanOrders = async (req, res) => {
   try {
-    const { ensureAndRunOneBatch } = require('./syncController');
-    console.log('[Order Sync] Resumable batch starting...');
-    const result = await ensureAndRunOneBatch('nepalcan_orders');
-    console.log(`[Order Sync] Batch: phase=${result.phase} ${result.processed}/${result.total} done=${result.done}`);
-    res.status(200).json({ status: 'success', message: result.done ? 'Sales sync completed' : `Sales sync batch: ${result.processed}/${result.total}`, ...result });
+    const { startSyncJob } = require('./syncController');
+    const syncType = req.body?.sync_type || req.query?.type || 'full';
+    const result = await startSyncJob(syncType, { createdBy: req.user?._id || null });
+    console.log(`[Order Sync] Background sync ${result.jobId} status=${result.status} started=${result.started} phase=${result.phase}`);
+    res.status(200).json({
+      status: 'success',
+      message: result.started
+        ? 'Sync started — orders and tracking will sync first'
+        : 'Sync already running — resuming',
+      jobId: result.jobId,
+      started: result.started,
+      ...result
+    });
   } catch (err) {
     console.error('[Order Sync] Error:', err);
-    res.status(500).json({ status: 'fail', message: err.message });
+    res.status(err.statusCode || 500).json({ status: 'fail', message: err.message });
   }
 };
 
@@ -74,7 +83,7 @@ exports.syncNepalcanOrders = async (req, res) => {
 // plus whole-dataset status counts; the browser never downloads the collection.
 const ORDER_LIST_PROJECTION = [
   'orderId', 'customer', 'vendor', 'source', 'orderStatus', 'paymentStatus', 'paymentMethod',
-  'totalAmount', 'shippingAmount', 'createdAt', 'processingAt', 'shippedAt', 'deliveredAt',
+  'totalAmount', 'shippingAmount', 'createdAt', 'confirmedAt', 'processingAt', 'shippedAt', 'deliveredAt',
   'cancelledAt', 'returnedAt', 'processingDurationHours', 'updatedAt'
 ].join(' ');
 
@@ -82,7 +91,12 @@ const escapeRegex = (value) => String(value).replace(/[.*+?^${}()|[\]\\]/g, '\\$
 
 const ORDER_SORT_FIELDS = {
   createdAt: 'createdAt',
+  confirmedAt: 'confirmedAt',
+  processingAt: 'processingAt',
+  shippedAt: 'shippedAt',
   deliveredAt: 'deliveredAt',
+  cancelledAt: 'cancelledAt',
+  returnedAt: 'returnedAt',
   totalAmount: 'totalAmount',
   orderStatus: 'orderStatus',
   orderId: 'orderId',
@@ -110,7 +124,7 @@ exports.getNepalcanOrders = async (req, res) => {
     if (!Number.isInteger(pageNumber) || pageNumber < 1 || !Number.isInteger(limitNumber) || limitNumber < 1 || limitNumber > 500) {
       return res.status(400).json({ message: 'page must be a positive integer and limit must be between 1 and 500' });
     }
-    if (!['created', 'delivered', 'returned', 'cancelled', 'shipped', 'processing'].includes(dateBasis)) {
+    if (!['created', 'confirmed', 'delivered', 'returned', 'cancelled', 'shipped', 'processing'].includes(dateBasis)) {
       return res.status(400).json({ message: 'Invalid dateBasis' });
     }
 
@@ -134,13 +148,12 @@ exports.getNepalcanOrders = async (req, res) => {
     }
 
     let sortField = 'createdAt';
-    const basisStatus = { delivered: 'Delivered', returned: 'Returned', cancelled: 'Cancelled', shipped: 'Shipped', processing: 'Processing' }[dateBasis];
+    const basisStatus = { confirmed: 'Confirmed', delivered: 'Delivered', returned: 'Returned', cancelled: 'Cancelled', shipped: 'Shipped', processing: 'Processing' }[dateBasis];
     if (basisStatus) {
-      // Delivered is an event date, not only a current status. A returned
-      // order may still have a valid deliveredAt event and must remain in
-      // delivered-date drilldowns unless the caller explicitly supplies a
-      // current-status filter.
-      if (!status && dateBasis !== 'delivered') baseQuery.orderStatus = basisStatus;
+      // dateBasis selects the lifecycle event date. Do not also restrict to the
+      // current orderStatus: an order confirmed or delivered earlier may have
+      // moved on since, and callers that want a current-status slice pass
+      // `status` explicitly.
       sortField = statusDateField(basisStatus);
     }
     if (startDate || endDate) {
@@ -213,18 +226,43 @@ exports.getNepalcanOrders = async (req, res) => {
 
 // Get order statistics and processing times
 // ponytail: ?startDate&endDate filter orders by createdAt (NPT day clamp); empty = all-time
-const STATS_CACHE_TTL_MS = 60 * 1000;
+const REPORT_CACHE_TTL_MS = 60 * 1000;
 const statsCache = new Map();
-const invalidateNepalcanStatsCache = () => statsCache.clear();
+const analyticsCache = new Map();
+const monthlyCache = new Map();
+const dailyCache = new Map();
+const invalidateNepalcanStatsCache = () => {
+  statsCache.clear();
+  analyticsCache.clear();
+  monthlyCache.clear();
+  dailyCache.clear();
+};
+exports.invalidateNepalcanCaches = invalidateNepalcanStatsCache;
+
+const cacheBypass = (req) => req.query?.refresh === '1' || req.query?.refresh === 'true';
+const cacheGet = (cache, key, bypass = false) => {
+  if (bypass) return null;
+  const hit = cache.get(key);
+  if (hit && Date.now() - hit.at < REPORT_CACHE_TTL_MS) return hit.value;
+  return null;
+};
+const cacheSet = (cache, key, value) => {
+  if (cache.size >= 100) cache.delete(cache.keys().next().value);
+  cache.set(key, { at: Date.now(), value });
+  return value;
+};
+const queryCacheKey = (req) => {
+  const query = { ...(req.query || {}) };
+  delete query.refresh;
+  return JSON.stringify(query);
+};
 
 exports.getNepalcanStats = async (req, res) => {
   try {
     const { startDate, endDate } = req.query;
     const cacheKey = `${startDate || ''}|${endDate || ''}`;
-    const cached = statsCache.get(cacheKey);
-    if (cached && Date.now() - cached.at < STATS_CACHE_TTL_MS) {
-      return res.json(cached.value);
-    }
+    const cachedStats = cacheGet(statsCache, cacheKey, cacheBypass(req));
+    if (cachedStats) return res.json(cachedStats);
     // Get basic stats
     const totalOrders = await NepalcanOrder.countDocuments();
     const statusCounts = await NepalcanOrder.aggregate([
@@ -245,29 +283,28 @@ exports.getNepalcanStats = async (req, res) => {
     if (createdAt.$gte && createdAt.$lte && createdAt.$gte > createdAt.$lte) {
       return res.status(400).json({ message: 'startDate cannot be after endDate' });
     }
-    const allOrders = await NepalcanOrder.find({
-      'statusHistory.1': { $exists: true },  // at least 2 status entries
-      createdAt
-    }).select('statusHistory orderStatus').lean();
+    const allOrders = await NepalcanOrder.find({ createdAt })
+      .select('statusHistory orderStatus createdAt confirmedAt processingAt shippedAt deliveredAt cancelledAt returnedAt trackingData rawData.orderStatus rawData.status rawData.updatedAt rawData.updated_at')
+      .lean();
 
     let totals = {};
     let counts = {};
     let ordersWithNoIntervalData = 0;
-    let totalFulfillmentHours = 0;
-    let fulfilledCount = 0;
     let exactTimelineOrders = 0;
     let estimatedTimelineOrders = 0;
 
     allOrders.forEach(order => {
-      const history = normalizeStatusHistory(order.statusHistory || []);
-      if (history.every(entry => entry.accuracy === 'exact')) exactTimelineOrders++;
-      else estimatedTimelineOrders++;
+      const rawHistory = normalizeStatusHistory(order.statusHistory || []);
+      if (rawHistory.length >= 2) {
+        if (rawHistory.every(entry => entry.accuracy === 'exact')) exactTimelineOrders++;
+        else estimatedTimelineOrders++;
+      }
 
       // Check if order has actual status interval data
-      const hasIntervalData = history.length >= 2 &&
-        history.some((entry, i) => {
+      const hasIntervalData = rawHistory.length >= 2 &&
+        rawHistory.some((entry, i) => {
           if (i === 0) return false;
-          return history[i - 1].status !== entry.status;
+          return rawHistory[i - 1].status !== entry.status;
         });
 
       if (!hasIntervalData) {
@@ -275,34 +312,28 @@ exports.getNepalcanStats = async (req, res) => {
         return;
       }
 
-      // Compute each transition pair
-      for (let i = 0; i < history.length - 1; i++) {
-        const from = history[i].status;
-        const to = history[i + 1].status;
+      // Compute each transition pair (legacy averages preserved)
+      for (let i = 0; i < rawHistory.length - 1; i++) {
+        const from = rawHistory[i].status;
+        const to = rawHistory[i + 1].status;
         const hours = Math.round(
-          (new Date(history[i + 1].timestamp) - new Date(history[i].timestamp)) / (1000 * 60 * 60)
+          (new Date(rawHistory[i + 1].timestamp) - new Date(rawHistory[i].timestamp)) / (1000 * 60 * 60)
         );
         if (hours < 0 || hours > 720) continue;
         const key = `${from}_to_${to}`;
         totals[key] = (totals[key] || 0) + hours;
         counts[key] = (counts[key] || 0) + 1;
       }
-
-      // Compute total fulfillment (first Pending to first Delivered)
-      if (order.orderStatus === 'Delivered') {
-        const pending = history.find(h => h.status === 'Pending');
-        const delivered = history.find(h => h.status === 'Delivered');
-        if (pending && delivered) {
-          const hours = Math.round(
-            (new Date(delivered.timestamp) - new Date(pending.timestamp)) / (1000 * 60 * 60)
-          );
-          if (hours >= 0 && hours <= 720) {
-            totalFulfillmentHours += hours;
-            fulfilledCount++;
-          }
-        }
-      }
     });
+
+    // New lifecycle timing: Pending -> Confirmed -> Delivered, independent of
+    // adjacent statusHistory pairs. Legacy orders without Confirmed are
+    // excluded from Confirmed metrics and reported in timingCoverage.
+    const timingsList = allOrders.map(order => computeOrderTimings(order));
+    const timingSummary = summarizeTimings(timingsList);
+    const roundHours = (value) => value == null ? null : Math.round(value * 100) / 100;
+    const withDelivered = timingsList.filter(item => Boolean(item.deliveredAt));
+    const deliveredMissingConfirmed = withDelivered.filter(item => !item.hasConfirmed).length;
 
     // Build averages for all transition pairs
     const averages = {};
@@ -318,17 +349,32 @@ exports.getNepalcanStats = async (req, res) => {
       paymentStatusCounts: paymentStatusCounts.map(s => ({ status: s._id, count: s.count })),
       averages: {
         ...averages,
+        pendingToConfirmed: roundHours(timingSummary.pendingToConfirmed.averageHours),
+        confirmedToDelivered: roundHours(timingSummary.confirmedToDelivered.averageHours),
+        pendingToDelivered: roundHours(timingSummary.pendingToDelivered.averageHours),
         // Legacy fields for backward compatibility
         pendingToProcessing: averages['Pending_to_Processing'] || 0,
         processingToDelivered: averages['Processing_to_Shipped'] || averages['Processing_to_Delivered'] || 0,
-        totalFulfillment: fulfilledCount > 0 ? Math.round(totalFulfillmentHours / fulfilledCount) : 0
+        totalFulfillment: roundHours(timingSummary.pendingToDelivered.averageHours) || 0
+      },
+      timingAverages: {
+        pendingToConfirmed: { ...timingSummary.pendingToConfirmed, averageHours: roundHours(timingSummary.pendingToConfirmed.averageHours) },
+        confirmedToDelivered: { ...timingSummary.confirmedToDelivered, averageHours: roundHours(timingSummary.confirmedToDelivered.averageHours) },
+        pendingToDelivered: { ...timingSummary.pendingToDelivered, averageHours: roundHours(timingSummary.pendingToDelivered.averageHours) }
+      },
+      timingCoverage: {
+        totalOrdersInWindow: allOrders.length,
+        ordersWithConfirmed: timingsList.filter(item => item.hasConfirmed).length,
+        deliveredOrders: withDelivered.length,
+        deliveredMissingConfirmed,
+        legacyMissingConfirmed: allOrders.length - timingsList.filter(item => item.hasConfirmed).length
       },
       ordersAnalyzed,
       ordersWithNoIntervalData,
       dateQuality: { exactTimelineOrders, estimatedTimelineOrders }
     };
 
-    statsCache.set(cacheKey, { at: Date.now(), value: stats });
+    cacheSet(statsCache, cacheKey, stats);
     res.json(stats);
 
   } catch (error) {
@@ -393,6 +439,7 @@ exports.getNepalcanOrderById = async (req, res) => {
       ...order.toObject(),
       statusHistory: history,
       ...lifecycleFields(order.toObject()),
+      timings: computeOrderTimings(order.toObject()),
       statusDurations,
       noPreviousData: order.statusHistory.length <= 1
     };
@@ -517,10 +564,11 @@ exports.getOrderTracking = async (req, res) => {
     const hasExternalId = Boolean(order.ncmManualOrderId || order.ncmOrderId || order.nclOrderId);
     const ncmStaleMs = 60 * 60 * 1000;
     const ncmIsStale = !order.ncmPortalSyncedAt || (Date.now() - new Date(order.ncmPortalSyncedAt).getTime() > ncmStaleMs);
-    if (order.orderStatus === 'Processing' && hasExternalId && ncmIsStale) {
+    if (['Confirmed', 'Processing'].includes(order.orderStatus) && hasExternalId && ncmIsStale) {
       try {
         const { syncOrderFromPortal } = require('../services/ncmPortalService');
         await syncOrderFromPortal(order);
+        invalidateNepalcanStatsCache();
         order = await NepalcanOrder.findOne({ orderId });
       } catch (err) {
         console.error(`[NCM Portal AutoSync] ${order.orderId}:`, err.message);
@@ -639,6 +687,7 @@ exports.getOrderTracking = async (req, res) => {
       priceHistory: order.priceHistory || base.priceHistory || []
     };
     Object.assign(response, lifecycleFields(order.toObject()));
+    response.timings = computeOrderTimings(order.toObject());
 
     // Keep logistics timeline when Commerce details do not include it.
     if (!response.marketplaceProcesses?.length && order.trackingData?.marketplaceProcesses?.length) {
@@ -676,6 +725,9 @@ exports.getOrderTracking = async (req, res) => {
 // Get comprehensive analytics for Nepalcan orders
 exports.getNepalcanAnalytics = async (req, res) => {
   try {
+    const analyticsKey = queryCacheKey(req);
+    const cachedAnalytics = cacheGet(analyticsCache, analyticsKey, cacheBypass(req));
+    if (cachedAnalytics) return res.json(cachedAnalytics);
     const now = new Date();
     const thirtyDaysAgo = new Date(now);
     thirtyDaysAgo.setDate(thirtyDaysAgo.getDate() - 30);
@@ -850,38 +902,12 @@ exports.getNepalcanAnalytics = async (req, res) => {
         { $project: { method: '$_id', count: 1, revenue: 1, netRevenue: 1, _id: 0 } }
       ]),
 
-      // 10. Vendor Processing Time Performance
-      NepalcanOrder.aggregate([
-        { $match: { orderStatus: 'Delivered', 'statusHistory.1': { $exists: true } } },
-        { $unwind: '$statusHistory' },
-        { $sort: { 'statusHistory.timestamp': 1 } },
-        { $group: {
-          _id: { vendor: '$vendor', orderId: '$orderId', status: '$statusHistory.status' },
-          firstTimestamp: { $first: '$statusHistory.timestamp' },
-          vendor: { $first: '$vendor' },
-          orderId: { $first: '$orderId' }
-        }},
-        { $group: {
-          _id: '$vendor',
-          orders: { $push: { orderId: '$orderId', status: '$_id.status', timestamp: '$firstTimestamp' } }
-        }},
-        { $project: {
-          vendor: '$_id',
-          orders: 1,
-          _id: 0
-        }}
-      ]),
+      // 10. Vendor Processing Time — computed from lifecycle rows below with
+      // the shared Pending -> Confirmed -> Delivered rules (also fetches new fields).
+      Promise.resolve([]),
 
-      // 11. Processing Time Distribution (buckets)
-      NepalcanOrder.aggregate([
-        { $match: { processingDurationHours: { $ne: null, $gt: 0, $lt: 720 } } },
-        { $bucket: {
-          groupBy: '$processingDurationHours',
-          boundaries: [0, 1, 6, 24, 72, 168, 720],
-          default: '720+',
-          output: { count: { $sum: 1 }, orders: { $push: { orderId: '$orderId', vendor: '$vendor', hours: '$processingDurationHours' } } }
-        }}
-      ]),
+      // 11. Processing Time Distribution — computed from lifecycle timings below
+      Promise.resolve([]),
 
       // 12. Hourly Order Pattern
       NepalcanOrder.aggregate([
@@ -898,34 +924,8 @@ exports.getNepalcanAnalytics = async (req, res) => {
       NepalcanOrder.find({ createdAt: { $gte: bsMonthBounds(bsMonthIdx < 5 ? bsYear - 1 : bsYear, (bsMonthIdx + 12 - 5) % 12).start } })
         .select('vendor createdAt totalAmount orderStatus').lean(),
 
-      // 14. Status Flow (count transitions from statusHistory)
-      NepalcanOrder.aggregate([
-        { $unwind: '$statusHistory' },
-        { $sort: { 'statusHistory.timestamp': 1 } },
-        { $group: {
-          _id: '$orderId',
-          statuses: { $push: '$statusHistory.status' }
-        }},
-        { $project: {
-          transitions: {
-            $map: {
-              input: { $range: [0, { $subtract: [{ $size: '$statuses' }, 1] }] },
-              as: 'i',
-              in: {
-                from: { $arrayElemAt: ['$statuses', '$$i'] },
-                to: { $arrayElemAt: ['$statuses', { $add: ['$$i', 1] }] }
-              }
-            }
-          }
-        }},
-        { $unwind: '$transitions' },
-        { $group: {
-          _id: { from: '$transitions.from', to: '$transitions.to' },
-          count: { $sum: 1 }
-        }},
-        { $sort: { count: -1 } },
-        { $project: { from: '$_id.from', to: '$_id.to', count: 1, _id: 0 } }
-      ]),
+      // 14. Status Flow — rebuilt from lifecycle rows below (avoid full unwind)
+      Promise.resolve([]),
 
       // 15. Delivery Zone / Shipping Address breakdown
       NepalcanOrder.aggregate([
@@ -946,7 +946,7 @@ exports.getNepalcanAnalytics = async (req, res) => {
     // original aggregation grouped every metric by createdAt, which moved
     // later deliveries into the order month.
     const lifecycleRows = await NepalcanOrder.find({})
-      .select('createdAt processingAt shippedAt deliveredAt returnedAt cancelledAt statusHistory trackingData totalAmount orderStatus customer vendor').lean();
+      .select('createdAt confirmedAt processingAt shippedAt deliveredAt returnedAt cancelledAt statusHistory trackingData rawData.orderStatus rawData.status rawData.updatedAt rawData.updated_at totalAmount orderStatus customer vendor').lean();
     const inWindow = (date, start, end = null) => date && new Date(date) >= start && (!end || new Date(date) <= end);
     const eventMetrics = (start, end = null) => {
       const result = { orderCount: 0, revenue: 0, netRevenue: 0, returnedRevenue: 0, deliveredCount: 0, returnedCount: 0, uniqueCustomers: 0 };
@@ -1116,59 +1116,60 @@ exports.getNepalcanAnalytics = async (req, res) => {
       return { day: label, orders: entry?.orders || 0, revenue: entry?.revenue || 0, netRevenue: entry?.netRevenue || 0 };
     });
 
-    // Process vendor processing time data
-    const vendorProcessingTime = vendorProcessingTimeRaw.map(vendor => {
-      const orders = vendor.orders || [];
-      const orderMap = {};
+    // Vendor processing time uses the shared Pending -> Confirmed -> Delivered
+    // timing rules. Legacy orders missing Confirmed are excluded from
+    // Confirmed-based metrics and surfaced through sample counts instead.
+    const vendorTimingMap = new Map();
+    for (const order of lifecycleRows) {
+      const vendor = order.vendor || 'Unknown';
+      if (!vendorTimingMap.has(vendor)) vendorTimingMap.set(vendor, []);
+      vendorTimingMap.get(vendor).push(computeOrderTimings(order));
+    }
 
-      // Group by orderId
-      orders.forEach(entry => {
-        if (!orderMap[entry.orderId]) orderMap[entry.orderId] = {};
-        orderMap[entry.orderId][entry.status] = new Date(entry.timestamp);
-      });
-
-      // Calculate processing time for each order
-      const processingTimes = [];
-      const fulfillmentTimes = [];
-
-      Object.values(orderMap).forEach(statusMap => {
-        // Processing time: Pending -> Processing
-        if (statusMap.Pending && statusMap.Processing) {
-          const hours = (statusMap.Processing - statusMap.Pending) / (1000 * 60 * 60);
-          if (hours >= 0 && hours < 720) processingTimes.push(hours); // Cap at 30 days
-        }
-        // Fulfillment time: Pending -> Delivered
-        if (statusMap.Pending && statusMap.Delivered) {
-          const hours = (statusMap.Delivered - statusMap.Pending) / (1000 * 60 * 60);
-          if (hours >= 0 && hours < 720) fulfillmentTimes.push(hours);
-        }
-      });
-
-      const avgProcessingHours = processingTimes.length > 0
-        ? Math.round(processingTimes.reduce((s, t) => s + t, 0) / processingTimes.length)
-        : null;
-      const avgFulfillmentHours = fulfillmentTimes.length > 0
-        ? Math.round(fulfillmentTimes.reduce((s, t) => s + t, 0) / fulfillmentTimes.length)
-        : null;
-
+    const vendorProcessingTime = [...vendorTimingMap.entries()].map(([vendor, list]) => {
+      const summary = summarizeTimings(list);
+      const avg = (span) => span.averageHours == null ? null : Math.round(span.averageHours * 100) / 100;
+      const avgPendingToConfirmedHours = avg(summary.pendingToConfirmed);
+      const avgConfirmedToDeliveredHours = avg(summary.confirmedToDelivered);
+      const avgPendingToDeliveredHours = avg(summary.pendingToDelivered);
       return {
-        vendor: vendor.vendor,
-        avgProcessingHours,
-        avgFulfillmentHours,
-        ordersWithProcessingData: processingTimes.length,
-        ordersWithFulfillmentData: fulfillmentTimes.length
+        vendor,
+        // Legacy keys kept for clients still reading them.
+        avgProcessingHours: avgPendingToConfirmedHours,
+        avgFulfillmentHours: avgPendingToDeliveredHours,
+        avgPendingToConfirmedHours,
+        avgConfirmedToDeliveredHours,
+        avgPendingToDeliveredHours,
+        ordersWithProcessingData: summary.pendingToConfirmed.sampleSize,
+        ordersWithConfirmedToDeliveredData: summary.confirmedToDelivered.sampleSize,
+        ordersWithFulfillmentData: summary.pendingToDelivered.sampleSize,
+        estimatedSamples: {
+          pendingToConfirmed: summary.pendingToConfirmed.estimatedSampleSize,
+          confirmedToDelivered: summary.confirmedToDelivered.estimatedSampleSize,
+          pendingToDelivered: summary.pendingToDelivered.estimatedSampleSize
+        },
+        ordersMissingConfirmed: list.filter(item => item.deliveredAt && !item.hasConfirmed).length
       };
-    }).filter(v => v.avgProcessingHours !== null || v.avgFulfillmentHours !== null);
+    }).filter(v => v.avgPendingToConfirmedHours !== null || v.avgConfirmedToDeliveredHours !== null || v.avgPendingToDeliveredHours !== null);
 
-    // Sort by processing time (best first, then worst first)
     const bestVendors = [...vendorProcessingTime]
-      .filter(v => v.avgProcessingHours !== null)
-      .sort((a, b) => a.avgProcessingHours - b.avgProcessingHours)
+      .filter(v => v.avgPendingToConfirmedHours !== null)
+      .sort((a, b) => a.avgPendingToConfirmedHours - b.avgPendingToConfirmedHours)
       .slice(0, 5);
 
     const worstVendors = [...vendorProcessingTime]
-      .filter(v => v.avgProcessingHours !== null)
-      .sort((a, b) => b.avgProcessingHours - a.avgProcessingHours)
+      .filter(v => v.avgPendingToConfirmedHours !== null)
+      .sort((a, b) => b.avgPendingToConfirmedHours - a.avgPendingToConfirmedHours)
+      .slice(0, 5);
+
+    const bestConfirmedToDelivered = [...vendorProcessingTime]
+      .filter(v => v.avgConfirmedToDeliveredHours !== null)
+      .sort((a, b) => a.avgConfirmedToDeliveredHours - b.avgConfirmedToDeliveredHours)
+      .slice(0, 5);
+
+    const worstConfirmedToDelivered = [...vendorProcessingTime]
+      .filter(v => v.avgConfirmedToDeliveredHours !== null)
+      .sort((a, b) => b.avgConfirmedToDeliveredHours - a.avgConfirmedToDeliveredHours)
       .slice(0, 5);
 
     const bestFulfillment = [...vendorProcessingTime]
@@ -1181,12 +1182,16 @@ exports.getNepalcanAnalytics = async (req, res) => {
       .sort((a, b) => b.avgFulfillmentHours - a.avgFulfillmentHours)
       .slice(0, 5);
 
+    const allTimings = lifecycleRows.map(order => computeOrderTimings(order));
+    const globalTiming = summarizeTimings(allTimings);
+    const deliveredTimings = allTimings.filter(item => item.deliveredAt);
+
     // Monthly comparison with % change
     const cm = currentMonth[0] || { orderCount: 0, revenue: 0, deliveredCount: 0, returnedCount: 0, uniqueCustomers: 0 };
     const lm = lastMonth[0] || { orderCount: 0, revenue: 0, deliveredCount: 0, returnedCount: 0, uniqueCustomers: 0 };
     const pctChange = (curr, prev) => prev > 0 ? Math.round(((curr - prev) / prev) * 100) : curr > 0 ? 100 : 0;
 
-    // Format processing time distribution
+    // Format processing time distribution from Pending -> Delivered lifecycle spans.
     const processingTimeBuckets = [
       { label: '< 1h', min: 0, max: 1 },
       { label: '1-6h', min: 1, max: 6 },
@@ -1195,10 +1200,12 @@ exports.getNepalcanAnalytics = async (req, res) => {
       { label: '3-7d', min: 72, max: 168 },
       { label: '7d+', min: 168, max: 720 }
     ];
-    const processingTimeDist = processingTimeBuckets.map(bucket => {
-      const found = processingTimeDistribution.find(b => b._id === bucket.min);
-      return { label: bucket.label, count: found?.count || 0 };
-    });
+    const processingTimeDist = processingTimeBuckets.map(bucket => ({
+      label: bucket.label,
+      count: allTimings.filter(item => item.pendingToDelivered &&
+        item.pendingToDelivered.hours >= bucket.min &&
+        (bucket.max === 720 ? item.pendingToDelivered.hours <= bucket.max : item.pendingToDelivered.hours < bucket.max)).length
+    }));
 
     // Format hourly pattern
     const hourlyData = Array.from({ length: 24 }, (_, i) => {
@@ -1249,14 +1256,16 @@ exports.getNepalcanAnalytics = async (req, res) => {
       return {
         vendor: v.vendor,
         returnRate: v.returnRate,
-        avgProcessingHours: pt?.avgProcessingHours || null,
+        avgProcessingHours: pt?.avgPendingToConfirmedHours ?? null,
+        avgConfirmedToDeliveredHours: pt?.avgConfirmedToDeliveredHours ?? null,
+        avgFulfillmentHours: pt?.avgPendingToDeliveredHours ?? null,
         totalOrders: v.totalOrders,
         totalRevenue: v.totalRevenue,
         deliveredRevenue: v.deliveredRevenue || 0
       };
     }).filter(d => d.avgProcessingHours !== null);
 
-    res.json({
+    const analyticsPayload = {
       revenueTrend,
       vendorPerformance,
       customerRetention: { totalCustomers, repeatCustomers, newCustomers, repeatRate, avgOrdersPerCustomer },
@@ -1277,8 +1286,23 @@ exports.getNepalcanAnalytics = async (req, res) => {
       vendorProcessingTime: {
         bestProcessing: bestVendors,
         worstProcessing: worstVendors,
+        bestConfirmedToDelivered,
+        worstConfirmedToDelivered,
         bestFulfillment,
         worstFulfillment
+      },
+      orderTiming: {
+        averages: {
+          pendingToConfirmed: { ...globalTiming.pendingToConfirmed },
+          confirmedToDelivered: { ...globalTiming.confirmedToDelivered },
+          pendingToDelivered: { ...globalTiming.pendingToDelivered }
+        },
+        coverage: {
+          totalOrders: lifecycleRows.length,
+          ordersWithConfirmed: allTimings.filter(item => item.hasConfirmed).length,
+          deliveredOrders: deliveredTimings.length,
+          deliveredMissingConfirmed: deliveredTimings.filter(item => !item.hasConfirmed).length
+        }
       },
       processingTimeDistribution: processingTimeDist,
       hourlyPattern: hourlyData,
@@ -1287,7 +1311,9 @@ exports.getNepalcanAnalytics = async (req, res) => {
       deliveryZones,
       customerLTV,
       returnVsProcessing: scatterData
-    });
+    };
+    cacheSet(analyticsCache, analyticsKey, analyticsPayload);
+    res.json(analyticsPayload);
   } catch (error) {
     console.error('Get Nepalcan analytics error:', error);
     res.status(500).json({ message: 'Failed to fetch analytics data', error: error.message });
@@ -1298,16 +1324,19 @@ exports.getNepalcanAnalytics = async (req, res) => {
 // placed/gross -> createdAt, delivered/net -> deliveredAt, returns -> returnedAt.
 exports.getMonthlyData = async (req, res) => {
   try {
+    const monthlyKey = queryCacheKey(req);
+    const cachedMonthly = cacheGet(monthlyCache, monthlyKey, cacheBypass(req));
+    if (cachedMonthly) return res.json(cachedMonthly);
     const rows = await NepalcanOrder.find({})
-      .select('createdAt processingAt shippedAt deliveredAt cancelledAt returnedAt statusHistory trackingData totalAmount orderStatus vendor customer paymentMethod').lean();
+      .select('createdAt confirmedAt processingAt shippedAt deliveredAt cancelledAt returnedAt statusHistory trackingData rawData.orderStatus rawData.status rawData.updatedAt rawData.updated_at totalAmount orderStatus vendor customer paymentMethod').lean();
     const map = new Map();
     const get = (y, m) => {
       const k = `${y}-${m}`;
       if (!map.has(k)) map.set(k, { year: y, month: m, totalOrders: 0, totalRevenue: 0,
         deliveredOrders: 0, deliveredRevenue: 0, returnedOrders: 0, returnedRevenue: 0,
-        cancelledOrders: 0, cancelledRevenue: 0, pendingOrders: 0, holdOrders: 0, processingOrders: 0, shippedOrders: 0,
-        processingEventOrders: 0, shippedEventOrders: 0,
-        monthEndPendingOrders: 0, monthEndHoldOrders: 0, monthEndProcessingOrders: 0, monthEndShippedOrders: 0,
+        cancelledOrders: 0, cancelledRevenue: 0, pendingOrders: 0, holdOrders: 0, confirmedOrders: 0, processingOrders: 0, shippedOrders: 0,
+        confirmedEventOrders: 0, processingEventOrders: 0, shippedEventOrders: 0,
+        monthEndPendingOrders: 0, monthEndHoldOrders: 0, monthEndConfirmedOrders: 0, monthEndProcessingOrders: 0, monthEndShippedOrders: 0,
         monthEndDeliveredOrders: 0, monthEndReturnedOrders: 0, monthEndCancelledOrders: 0, monthEndUnknownOrders: 0,
         createdDeliveredOrders: 0, createdReturnedOrders: 0, createdCancelledOrders: 0,
         vendors: new Set(), customers: new Set(), payMethods: new Set() });
@@ -1325,6 +1354,7 @@ exports.getMonthlyData = async (req, res) => {
         if (o.orderStatus !== 'Cancelled') b.totalRevenue += amt;
         if (o.orderStatus === 'Pending') b.pendingOrders += 1;
         else if (o.orderStatus === 'Hold') b.holdOrders += 1;
+        else if (o.orderStatus === 'Confirmed') b.confirmedOrders += 1;
         else if (o.orderStatus === 'Processing') b.processingOrders += 1;
         else if (o.orderStatus === 'Shipped') b.shippedOrders += 1;
         else if (o.orderStatus === 'Delivered') b.createdDeliveredOrders += 1;
@@ -1334,6 +1364,7 @@ exports.getMonthlyData = async (req, res) => {
         const monthEndField = {
           Pending: 'monthEndPendingOrders',
           Hold: 'monthEndHoldOrders',
+          Confirmed: 'monthEndConfirmedOrders',
           Processing: 'monthEndProcessingOrders',
           Shipped: 'monthEndShippedOrders',
           Delivered: 'monthEndDeliveredOrders',
@@ -1344,6 +1375,10 @@ exports.getMonthlyData = async (req, res) => {
         if (o.vendor) b.vendors.add(o.vendor);
         if (o.customer) b.customers.add(o.customer);
         b.payMethods.add(o.paymentMethod || 'Unknown');
+      }
+      if (dates.confirmedAt) {
+        const { y, m } = bsKeyOf(dates.confirmedAt);
+        get(y, m).confirmedEventOrders += 1;
       }
       if (dates.processingAt) {
         const { y, m } = bsKeyOf(dates.processingAt);
@@ -1388,9 +1423,9 @@ exports.getMonthlyData = async (req, res) => {
           deliveredOrders: b.deliveredOrders, deliveredRevenue: Math.round(b.deliveredRevenue * 100) / 100,
           returnedOrders: b.returnedOrders, returnedRevenue: Math.round(b.returnedRevenue * 100) / 100,
           cancelledOrders: b.cancelledOrders, cancelledRevenue: Math.round(b.cancelledRevenue * 100) / 100,
-          pendingOrders: b.pendingOrders, holdOrders: b.holdOrders, processingOrders: b.processingOrders, shippedOrders: b.shippedOrders,
-          processingEventOrders: b.processingEventOrders, shippedEventOrders: b.shippedEventOrders,
-          monthEndPendingOrders: b.monthEndPendingOrders, monthEndHoldOrders: b.monthEndHoldOrders,
+          pendingOrders: b.pendingOrders, holdOrders: b.holdOrders, confirmedOrders: b.confirmedOrders, processingOrders: b.processingOrders, shippedOrders: b.shippedOrders,
+          confirmedEventOrders: b.confirmedEventOrders, processingEventOrders: b.processingEventOrders, shippedEventOrders: b.shippedEventOrders,
+          monthEndPendingOrders: b.monthEndPendingOrders, monthEndHoldOrders: b.monthEndHoldOrders, monthEndConfirmedOrders: b.monthEndConfirmedOrders,
           monthEndProcessingOrders: b.monthEndProcessingOrders, monthEndShippedOrders: b.monthEndShippedOrders,
           monthEndDeliveredOrders: b.monthEndDeliveredOrders, monthEndReturnedOrders: b.monthEndReturnedOrders,
           monthEndCancelledOrders: b.monthEndCancelledOrders, monthEndUnknownOrders: b.monthEndUnknownOrders,
@@ -1401,14 +1436,16 @@ exports.getMonthlyData = async (req, res) => {
           deliveryRate: b.totalOrders ? Math.round((b.deliveredOrders / b.totalOrders) * 1000) / 10 : 0 };
       });
 
-    res.json({ months: monthlyData, dateAudit: audit });
+    const monthlyPayload = { months: monthlyData, dateAudit: audit };
+    cacheSet(monthlyCache, monthlyKey, monthlyPayload);
+    res.json(monthlyPayload);
   } catch (error) {
     console.error('Get monthly data error:', error);
     res.status(500).json({ message: 'Failed to fetch monthly data', error: error.message });
   }
 };
 
-const ORDER_STATUSES = ['Pending', 'Hold', 'Processing', 'Shipped', 'Delivered', 'Cancelled', 'Returned'];
+const ORDER_STATUSES = ['Pending', 'Hold', 'Confirmed', 'Processing', 'Shipped', 'Delivered', 'Cancelled', 'Returned'];
 
 // Daily event report. Placed orders and gross use createdAt; delivered/net and
 // returns use their lifecycle timestamps so month/day boundaries stay correct.
@@ -1430,21 +1467,26 @@ exports.getDailySalesData = async (req, res) => {
     // ponytail: clamp to 92 days, bigger ranges use /monthly
     if ((end - start) / 86400000 > 92) start = new Date(end.getTime() - 91 * 86400000);
 
+    const dailyKey = queryCacheKey(req);
+    const cachedDaily = cacheGet(dailyCache, dailyKey, cacheBypass(req));
+    if (cachedDaily) return res.json(cachedDaily);
+
     const range = { $gte: start, $lte: end };
     const query = { $or: [
-      { createdAt: range }, { deliveredAt: range }, { returnedAt: range }, { cancelledAt: range },
-      { statusHistory: { $elemMatch: { status: { $in: ['Delivered', 'Returned', 'Cancelled'] }, timestamp: range } } }
+      { createdAt: range }, { confirmedAt: range }, { deliveredAt: range }, { returnedAt: range }, { cancelledAt: range },
+      { statusHistory: { $elemMatch: { status: { $in: ['Confirmed', 'Delivered', 'Returned', 'Cancelled'] }, timestamp: range } } }
     ] };
     if (vendor) query.vendor = new RegExp(`^${vendor.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}$`, 'i');
     const rows = await NepalcanOrder.find(query)
-      .select('createdAt deliveredAt returnedAt cancelledAt statusHistory trackingData rawData.createdAt totalAmount orderStatus vendor customer').lean();
+      .select('createdAt confirmedAt deliveredAt returnedAt cancelledAt statusHistory trackingData rawData.createdAt rawData.updatedAt rawData.updated_at totalAmount orderStatus vendor customer').lean();
     const dayMap = new Map();
     const vendorMap = new Map();
     const hourlyMap = new Map();
     const getDay = (key) => {
-      if (!dayMap.has(key)) dayMap.set(key, { orders: 0, revenue: 0, deliveredOrders: 0, deliveredRevenue: 0,
-        returnedOrders: 0, returnedRevenue: 0, cancelledOrders: 0, cancelledRevenue: 0,
-        shippedOrders: 0, pendingOrders: 0, holdOrders: 0, processingOrders: 0, customers: new Set() });
+      if (!dayMap.has(key)) dayMap.set(key, { orders: 0, revenue: 0, confirmedOrders: 0, confirmedEventOrders: 0,
+        deliveredOrders: 0, deliveredRevenue: 0, returnedOrders: 0, returnedRevenue: 0,
+        cancelledOrders: 0, cancelledRevenue: 0, shippedOrders: 0, pendingOrders: 0, holdOrders: 0,
+        processingOrders: 0, customers: new Set() });
       return dayMap.get(key);
     };
     const inRange = (date) => date && new Date(date) >= start && new Date(date) <= end;
@@ -1460,6 +1502,7 @@ exports.getDailySalesData = async (req, res) => {
           d.orders += 1; d.revenue += amount; d.customers.add(o.customer || 'Unknown');
           if (o.orderStatus === 'Pending') d.pendingOrders += 1;
           else if (o.orderStatus === 'Hold') d.holdOrders += 1;
+          else if (o.orderStatus === 'Confirmed') d.confirmedOrders += 1;
           else if (o.orderStatus === 'Processing') d.processingOrders += 1;
           else if (o.orderStatus === 'Shipped') d.shippedOrders += 1;
           const name = o.vendor || 'Unknown';
@@ -1470,6 +1513,9 @@ exports.getDailySalesData = async (req, res) => {
           hourlyMap.get(hour).orders += 1; hourlyMap.get(hour).revenue += amount;
         }
         if (!o.rawData?.createdAt) fallbackCount += 1;
+      }
+      if (dates.confirmedAt && inRange(dates.confirmedAt)) {
+        const d = getDay(toNptDateStr(dates.confirmedAt)); d.confirmedEventOrders += 1;
       }
       if (o.orderStatus === 'Delivered' && !dates.deliveredAt) dateAudit.deliveredMissingDate += 1;
       if (dates.deliveredAt && inRange(dates.deliveredAt)) {
@@ -1505,6 +1551,8 @@ exports.getDailySalesData = async (req, res) => {
         orders,
         revenue: d.revenue || 0,
         avgOrderValue: orders ? Math.round((d.revenue || 0) / orders) : 0,
+        confirmedOrders: d.confirmedOrders || 0,
+        confirmedEventOrders: d.confirmedEventOrders || 0,
         deliveredOrders: d.deliveredOrders || 0,
         deliveredRevenue: d.deliveredRevenue || 0,
         returnedOrders: d.returnedOrders || 0,
@@ -1512,6 +1560,7 @@ exports.getDailySalesData = async (req, res) => {
         cancelledRevenue: d.cancelledRevenue || 0,
         shippedOrders: d.shippedOrders || 0,
         pendingOrders: d.pendingOrders || 0,
+        holdOrders: d.holdOrders || 0,
         processingOrders: d.processingOrders || 0,
         uniqueCustomers: d.customers ? d.customers.size : 0,
       });
@@ -1521,19 +1570,23 @@ exports.getDailySalesData = async (req, res) => {
     }));
     const summary = days.reduce((s, d) => ({
       orders: s.orders + d.orders, revenue: s.revenue + d.revenue,
+      confirmedOrders: s.confirmedOrders + d.confirmedOrders,
+      confirmedEventOrders: s.confirmedEventOrders + d.confirmedEventOrders,
       deliveredOrders: s.deliveredOrders + d.deliveredOrders,
       deliveredRevenue: s.deliveredRevenue + d.deliveredRevenue,
       returnedOrders: s.returnedOrders + d.returnedOrders,
       cancelledOrders: s.cancelledOrders + d.cancelledOrders,
       cancelledRevenue: s.cancelledRevenue + d.cancelledRevenue,
-    }), { orders: 0, revenue: 0, deliveredOrders: 0, deliveredRevenue: 0, returnedOrders: 0, cancelledOrders: 0, cancelledRevenue: 0 });
+    }), { orders: 0, revenue: 0, confirmedOrders: 0, confirmedEventOrders: 0, deliveredOrders: 0, deliveredRevenue: 0, returnedOrders: 0, cancelledOrders: 0, cancelledRevenue: 0 });
 
     const topVendors = [...vendorMap.values()]
       .sort((a, b) => b.orders - a.orders || b.deliveredOrders - a.deliveredOrders || b.revenue - a.revenue)
       .slice(0, 10)
       .map(v => ({ ...v, avgAmount: v.orders ? Math.round(v.revenue / v.orders) : 0 }));
-    res.json({ days, hourly, topVendors, summary, fallbackCount, dateAudit,
-      range: { startDate: toNptDateStr(start), endDate: toNptDateStr(end) } });
+    const dailyPayload = { days, hourly, topVendors, summary, fallbackCount, dateAudit,
+      range: { startDate: toNptDateStr(start), endDate: toNptDateStr(end) } };
+    cacheSet(dailyCache, dailyKey, dailyPayload);
+    res.json(dailyPayload);
   } catch (error) {
     console.error('Get daily sales error:', error);
     res.status(500).json({ message: 'Failed to fetch daily sales', error: error.message });
@@ -1575,7 +1628,7 @@ exports.updateNepalcanOrder = async (req, res) => {
         accuracy: 'exact'
       }]);
       const lifecycle = lifecycleFields({ ...order.toObject(), statusHistory: setFields.statusHistory });
-      for (const field of ['processingAt', 'shippedAt', 'deliveredAt', 'cancelledAt', 'returnedAt']) {
+      for (const field of ['confirmedAt', 'processingAt', 'shippedAt', 'deliveredAt', 'cancelledAt', 'returnedAt']) {
         if (lifecycle[field]) setFields[field] = lifecycle[field];
       }
     }
@@ -1608,6 +1661,7 @@ exports.updateNepalcanOrder = async (req, res) => {
     } catch (statsError) {
       console.error('[Order Update] Stats update failed:', statsError.message);
     }
+    invalidateNepalcanStatsCache();
 
     // Auto-recalculate Lead revenue when order becomes Delivered or amount changes on Delivered order
     if (updated.vendor_lead_id && (
@@ -1719,24 +1773,26 @@ exports.syncExternalLogistics = async (req, res) => {
     const { orderId } = req.body || {};
 
     if (orderId) {
-      const order = await NepalcanOrder.findOne({ orderId }).select('_id orderId orderStatus ncmOrderId nclOrderId originBranch originBranchName destinationBranch destinationBranchName ncmOriginBranch ncmDestinationBranch');
+      const order = await NepalcanOrder.findOne({ orderId }).select('_id orderId orderStatus ncmOrderId nclOrderId isRTV totalAmount customer originBranch originBranchName destinationBranch destinationBranchName ncmOriginBranch ncmDestinationBranch');
       if (!order) return res.status(404).json({ status: 'fail', message: 'Order not found' });
       if (order.orderStatus === 'Delivered') {
         return res.status(400).json({ status: 'fail', message: 'Delivered orders are not synced from NCM portal' });
       }
-      if (order.orderStatus !== 'Processing') {
-        return res.status(400).json({ status: 'fail', message: 'Only Processing orders are synced from NCM portal' });
+      if (!['Confirmed', 'Processing'].includes(order.orderStatus)) {
+        return res.status(400).json({ status: 'fail', message: 'Only Confirmed or Processing orders are synced from NCM portal' });
       }
       if (!order.ncmOrderId && !order.nclOrderId) {
         return res.status(400).json({ status: 'fail', message: 'Order has no external logistics ID' });
       }
       const result = await syncOrderFromPortal(order);
+      invalidateNepalcanStatsCache();
       return res.json({ status: 'success', data: result });
     }
 
     const limit = Math.min(Math.max(parseInt(req.body?.limit, 10) || 50, 1), 200);
     const delayMs = Math.min(Math.max(parseInt(req.body?.delayMs, 10) || 500, 0), 5000);
     const result = await syncProcessingOrdersFromPortal({ limit, delayMs });
+    invalidateNepalcanStatsCache();
     res.json({ status: 'success', data: result });
   } catch (err) {
     console.error('[NCM Portal Sync] Error:', err);
@@ -1794,7 +1850,7 @@ exports.getFollowUpOperations = async (req, res) => {
     if (req.query.mismatchOnly === 'true') filter.ncmRouteMismatch = true;
     if (req.query.cityCategory) filter.cityCategory = req.query.cityCategory;
     if (req.query.orderStatus && String(req.query.orderStatus).trim()) {
-      const allowed = ['Pending', 'Hold', 'Processing', 'Shipped', 'Delivered', 'Cancelled', 'Returned', 'Returning', 'Return Processing', 'Return Delivered'];
+      const allowed = ['Pending', 'Hold', 'Confirmed', 'Processing', 'Shipped', 'Delivered', 'Cancelled', 'Returned', 'Returning', 'Return Processing', 'Return Delivered'];
       const wanted = String(req.query.orderStatus).trim();
       if (allowed.includes(wanted)) filter.orderStatus = wanted;
     }
@@ -1933,11 +1989,12 @@ exports.setManualNcmOrderId = async (req, res) => {
     let syncResult = null;
     if (newValue) {
       try {
-        syncResult = await syncOrderFromPortal(order.toObject(), { force: true, allowedStatuses: ['Pending', 'Hold', 'Processing', 'Shipped', 'Delivered', 'Cancelled', 'Returned', 'Returning', 'Return Processing', 'Return Delivered'] });
+        syncResult = await syncOrderFromPortal(order.toObject(), { force: true, allowedStatuses: ['Pending', 'Hold', 'Confirmed', 'Processing', 'Shipped', 'Delivered', 'Cancelled', 'Returned', 'Returning', 'Return Processing', 'Return Delivered'] });
       } catch (syncErr) {
         syncResult = { error: syncErr.message };
       }
     }
+    invalidateNepalcanStatsCache();
 
     const updated = await NepalcanOrder.findOne({ orderId }).lean();
     res.json({ status: 'success', data: { order: updated, syncResult } });

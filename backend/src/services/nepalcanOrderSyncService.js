@@ -12,13 +12,14 @@ const {
 
 const LOGISTICS_API = 'https://can-logistic-prod-84pie.ondigitalocean.app/api/public/marketplace-tracker';
 
-const STATUS_RANK = ['Pending', 'Hold', 'Processing', 'Shipped', 'Delivered', 'Cancelled', 'Returned', 'Returning', 'Return Processing', 'Return Delivered'];
+const STATUS_RANK = ['Pending', 'Hold', 'Confirmed', 'Processing', 'Shipped', 'Delivered', 'Cancelled', 'Returned', 'Returning', 'Return Processing', 'Return Delivered'];
 const TRACKING_STATUS_MAP = {
   'returned': 'Returned',
   'delivered': 'Delivered',
   'delivery failed': 'Delivered',
   'shipped': 'Shipped',
   'processing': 'Processing',
+  'confirmed': 'Confirmed',
 };
 
 // ponytail: explicit return set — initiated/declined are keepers (still Delivered), not returns
@@ -155,7 +156,7 @@ const LOGISTICS_ORDER_STATUS_MAP = {
   delivered: 'Delivered',
   shipped: 'Shipped',
   processing: 'Processing',
-  confirmed: 'Processing',
+  confirmed: 'Confirmed',
   pending: 'Pending',
 };
 const deriveFromLogisticsFields = (td) => {
@@ -390,7 +391,7 @@ const buildOrderUpdate = (orderData, trackingData, existingOrder, detailData = n
       setFields.statusHistory = timeline;
       setFields.statusSource = statusSource;
     }
-    for (const field of ['processingAt', 'shippedAt', 'deliveredAt', 'cancelledAt', 'returnedAt']) {
+    for (const field of ['confirmedAt', 'processingAt', 'shippedAt', 'deliveredAt', 'cancelledAt', 'returnedAt']) {
       if (lifecycle[field]) setFields[field] = lifecycle[field];
     }
 
@@ -452,6 +453,7 @@ const buildOrderUpdate = (orderData, trackingData, existingOrder, detailData = n
     createdAt: orderData.createdAt ? new Date(orderData.createdAt) : new Date(),
     apiUpdatedAt,
     statusHistory: timeline,
+    confirmedAt: lifecycle.confirmedAt,
     processingAt: lifecycle.processingAt,
     shippedAt: lifecycle.shippedAt,
     deliveredAt: lifecycle.deliveredAt,
@@ -482,6 +484,7 @@ const buildOrderUpdate = (orderData, trackingData, existingOrder, detailData = n
 const syncNepalcanOrders = async (token = null, options = {}) => {
   const startTime = Date.now();
   const forceAll = Boolean(options.forceAll);
+  const skipNcmPortal = Boolean(options.skipNcmPortal);
   let errorMessage = null;
   let apiResponse = null;
   let newCount = 0, updatedCount = 0, skippedCount = 0;
@@ -516,9 +519,11 @@ const syncNepalcanOrders = async (token = null, options = {}) => {
       return { synced: 0, newOrders: 0, updatedOrders: 0, skippedOrders: 0, message: 'No orders to sync' };
     }
 
-    // Load existing DB orders into map for O(1) delta comparison
+    // Load existing DB orders into map for O(1) delta comparison. Projection
+    // carries lifecycle/tracking/detail fields because buildOrderUpdate merges
+    // history and keeps existing detail/weight values when a sync omits them.
     const existingOrders = await NepalcanOrder.find({})
-      .select('orderId apiUpdatedAt orderStatus customer vendor totalAmount shippingAmount paymentStatus deliveredAt priceHistory ncmOrderId nclOrderId isRTV externalDeliveryEvent')
+      .select('orderId apiUpdatedAt orderStatus statusSource customer vendor totalAmount shippingAmount paymentStatus paymentMethod source createdAt deliveredAt confirmedAt processingAt shippedAt cancelledAt returnedAt statusHistory trackingData rawData detailData priceHistory ncmOrderId ncmManualOrderId nclOrderId isRTV externalDeliveryEvent externalDeliveryCharge externalCodCollected externalPriceChanged lastStatusChangedAt ourWeight ourWeightKg ncmPortalStatus ncmStatusTimeline')
       .lean();
     const existingMap = new Map(existingOrders.map(o => [o.orderId, o]));
 
@@ -835,8 +840,10 @@ const syncNepalcanOrders = async (token = null, options = {}) => {
 
   console.log(`[Nepalcan Sync] Done in ${durationMs}ms — ${synced} synced (${newCount} new, ${updatedCount} updated, ${skippedCount} skipped)`);
 
-  // Non-blocking: sync NCM portal logistics for Processing orders with external IDs only
-  setImmediate(() => {
+  // Non-blocking: sync NCM portal logistics for Processing/Confirmed orders
+  // with external IDs. Full sync callers that run NCM explicitly pass
+  // skipNcmPortal so two portal crawls never overlap.
+  if (!skipNcmPortal) setImmediate(() => {
     require('./ncmPortalService').syncProcessingOrdersFromPortal({ limit: 50, delayMs: 500 })
       .then(r => console.log('[NCM Portal Sync] background', JSON.stringify({ synced: r.synced, failed: r.failed, total: r.total })))
       .catch(e => console.error('[NCM Portal Sync] background error', e.message));
@@ -859,7 +866,7 @@ const enrichOrdersWithTracking = async () => {
       // Returned orders can still have a valid delivery event (delivered,
       // then returned). Keep them in enrichment so deliveredAt is retained
       // for delivery-event and month-end reporting.
-      orderStatus: { $in: ['Pending', 'Processing', 'Shipped', 'Delivered', 'Returned'] },
+      orderStatus: { $in: ['Pending', 'Hold', 'Confirmed', 'Processing', 'Shipped', 'Delivered', 'Returned'] },
       createdAt: { $gte: from, $lte: to }
     });
     if (activeOrders.length === 0) {
@@ -909,7 +916,7 @@ const enrichOrdersWithTracking = async () => {
         : (order.statusHistory || []);
       const lifecycle = lifecycleFields({ ...order.toObject(), statusHistory: mergedTimeline, trackingData });
       if (timeline.length > 0) setFields.statusHistory = mergedTimeline;
-      for (const field of ['processingAt', 'shippedAt', 'deliveredAt', 'cancelledAt', 'returnedAt']) {
+      for (const field of ['confirmedAt', 'processingAt', 'shippedAt', 'deliveredAt', 'cancelledAt', 'returnedAt']) {
         if (lifecycle[field]) setFields[field] = lifecycle[field];
       }
       if (resolved.status !== order.orderStatus) {

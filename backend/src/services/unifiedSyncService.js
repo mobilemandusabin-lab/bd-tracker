@@ -52,10 +52,16 @@ const runFullSync = async (triggeredBy = 'cron', userId = null) => {
     try {
       tasks.nepalcanOrders = { ran: true };
       tasks.vendorSync = { ran: true };
+      tasks.ncmPortalSync = { ran: true };
       syncResult = await syncAllNepalcanData(userId);
       tasks.nepalcanOrders.success = syncResult.orders?.synced >= 0;
       tasks.nepalcanOrders.ordersSynced = syncResult.orders?.synced || 0;
       tasks.nepalcanOrders.durationMs = Date.now() - nepalcanStart;
+      tasks.ncmPortalSync.success = !syncResult.ncmPortal?.errors?.length || (syncResult.ncmPortal?.synced || 0) > 0 || (syncResult.ncmPortal?.total || 0) === 0;
+      tasks.ncmPortalSync.synced = syncResult.ncmPortal?.synced || 0;
+      tasks.ncmPortalSync.failed = syncResult.ncmPortal?.failed || 0;
+      tasks.ncmPortalSync.total = syncResult.ncmPortal?.total || 0;
+      tasks.ncmPortalSync.durationMs = syncResult.ncmPortal?.durationMs ?? (Date.now() - nepalcanStart);
       tasks.vendorSync.success = true;
       tasks.vendorSync.vendorsSynced = syncResult.vendors?.synced || 0;
       tasks.vendorSync.vendorsCreated = syncResult.vendors?.created || 0;
@@ -63,6 +69,7 @@ const runFullSync = async (triggeredBy = 'cron', userId = null) => {
       tasks.vendorSync.durationMs = Date.now() - nepalcanStart;
     } catch (err) {
       tasks.nepalcanOrders = { ran: true, success: false, error: err.message, durationMs: Date.now() - nepalcanStart };
+      tasks.ncmPortalSync = { ran: true, success: false, error: err.message, durationMs: Date.now() - nepalcanStart };
       tasks.vendorSync = { ran: true, success: false, error: err.message, durationMs: Date.now() - nepalcanStart };
       console.error('[Full Sync] Nepalcan sync failed:', err.message);
     }

@@ -18,13 +18,21 @@ const {
 
 const API_BASE = 'https://commerce.thecanbrand.com/api';
 const MAX_RETRIES = parseInt(process.env.SYNC_MAX_RETRIES) || 3;
-// Fast defaults (overridable via env). Caps protect external APIs.
-const ORDERS_LIMIT = Math.min(parseInt(process.env.SYNC_ORDERS_LIMIT) || 500, 1000);
-const TRACKING_LIMIT = Math.min(parseInt(process.env.SYNC_TRACKING_LIMIT) || 100, 250);
-const DETAILS_LIMIT = Math.min(parseInt(process.env.SYNC_DETAILS_LIMIT) || 100, 250);
-const VENDORS_LIMIT = Math.min(parseInt(process.env.SYNC_VENDORS_LIMIT) || 100, 250);
-const TRACKING_CONCURRENCY = Math.min(parseInt(process.env.SYNC_TRACKING_CONCURRENCY) || 10, 20);
-const DETAILS_CONCURRENCY = Math.min(parseInt(process.env.SYNC_DETAILS_CONCURRENCY) || 10, 20);
+const envInt = (name, fallback) => {
+  const parsed = Number.parseInt(process.env[name], 10);
+  return Number.isFinite(parsed) ? parsed : fallback;
+};
+const clamp = (value, min, max) => Math.min(Math.max(value, min), max);
+// Fast defaults (overridable via env). Lower bounds keep batches large enough
+// that a 2-minute cron tick makes real progress instead of crawling at 25 rows.
+const ORDERS_LIMIT = clamp(envInt('SYNC_ORDERS_LIMIT', 500), 200, 1000);
+const TRACKING_LIMIT = clamp(envInt('SYNC_TRACKING_LIMIT', 100), 100, 250);
+const DETAILS_LIMIT = clamp(envInt('SYNC_DETAILS_LIMIT', 100), 50, 250);
+const VENDORS_LIMIT = clamp(envInt('SYNC_VENDORS_LIMIT', 100), 100, 250);
+const TRACKING_CONCURRENCY = clamp(envInt('SYNC_TRACKING_CONCURRENCY', 10), 5, 20);
+const DETAILS_CONCURRENCY = clamp(envInt('SYNC_DETAILS_CONCURRENCY', 10), 5, 20);
+const DETAIL_MAX_ATTEMPTS = clamp(envInt('SYNC_DETAILS_MAX_ATTEMPTS', 3), 1, 10);
+const DETAILS_STALE_DAYS = clamp(envInt('SYNC_DETAILS_STALE_DAYS', 90), 1, 3650);
 
 const authHeaders = (token) => ({
   'Content-Type': 'application/json',
@@ -52,10 +60,25 @@ const processOrdersPage = async (job, token) => {
 
   const ids = ordersList.map(o => o.orderId || o._id).filter(Boolean);
   const existing = await NepalcanOrder.find({ orderId: { $in: ids } })
-    .select('orderId apiUpdatedAt orderStatus totalAmount shippingAmount priceHistory statusHistory trackingData processingAt shippedAt deliveredAt cancelledAt returnedAt customer vendor paymentStatus paymentMethod source rawData').lean();
+    .select('orderId apiUpdatedAt orderStatus statusSource customer vendor totalAmount shippingAmount paymentStatus paymentMethod source createdAt deliveredAt confirmedAt processingAt shippedAt cancelledAt returnedAt statusHistory trackingData rawData detailData priceHistory ncmOrderId ncmManualOrderId nclOrderId isRTV externalDeliveryEvent externalDeliveryCharge externalCodCollected externalPriceChanged lastStatusChangedAt ourWeight ourWeightKg ncmPortalStatus ncmStatusTimeline')
+    .lean();
   const existingMap = new Map(existing.map(o => [o.orderId, o]));
 
-  const vendorNames = [...new Set(ordersList.map(o => o.vendor).filter(Boolean))];
+  // Candidate-first: unchanged rows can be advanced by the tracking phase.
+  // The orders phase only fetches tracking for new or API-changed rows.
+  const candidates = [];
+  let successful = 0, failed = 0;
+  for (const orderData of ordersList) {
+    const orderId = orderData.orderId || orderData._id;
+    const ex = orderId ? existingMap.get(orderId) : null;
+    if (ex && isOrderFrozen(ex)) { successful++; continue; }
+    const apiTs = orderData.updatedAt ? new Date(orderData.updatedAt).getTime() : 0;
+    const storedTs = ex?.apiUpdatedAt ? new Date(ex.apiUpdatedAt).getTime() : 0;
+    if (ex && apiTs > 0 && storedTs > 0 && apiTs === storedTs) { successful++; continue; }
+    candidates.push(orderData);
+  }
+
+  const vendorNames = [...new Set(candidates.map(o => o.vendor).filter(Boolean))];
   const vendorLeads = vendorNames.length ? await Lead.find({
     $or: [{ business_name: { $in: vendorNames } }, { nepalcanId: { $in: vendorNames } }]
   }).select('_id business_name nepalcanId').lean() : [];
@@ -65,31 +88,15 @@ const processOrdersPage = async (job, token) => {
     if (vl.nepalcanId) vlMap.set(vl.nepalcanId, vl._id);
   }
 
-  const trackingMap = await batchFetchTracking(ids, TRACKING_CONCURRENCY);
+  const candidateIds = candidates.map(o => o.orderId || o._id).filter(Boolean);
+  const trackingMap = candidateIds.length ? await batchFetchTracking(candidateIds, TRACKING_CONCURRENCY) : new Map();
   const ops = [];
   const statChanges = [];
-  let successful = 0, failed = 0;
-  for (const orderData of ordersList) {
+  for (const orderData of candidates) {
     try {
       const orderId = orderData.orderId || orderData._id;
       const ex = existingMap.get(orderId);
-      const apiTs = orderData.updatedAt ? new Date(orderData.updatedAt).getTime() : 0;
-      const storedTs = ex?.apiUpdatedAt ? new Date(ex.apiUpdatedAt).getTime() : 0;
-
-      // Skip frozen orders — terminal status + grace period expired.
-      // These are done and won't change; no point writing them every sync.
-      if (ex && isOrderFrozen(ex)) { successful++; continue; }
-
-      // Skip if API timestamp unchanged AND order is terminal (can't advance further)
-      if (ex && apiTs > 0 && storedTs > 0 && apiTs === storedTs && ['Delivered', 'Cancelled', 'Returned'].includes(ex.orderStatus)) { successful++; continue; }
-
-      // Skip unchanged non-terminal rows when the tracker returned nothing for
-      // them: buildOrderUpdate would only rewrite identical values plus
-      // lastSyncedAt/updatedAt. They stay in the window and are re-checked on
-      // the next pass.
       const trackingData = trackingMap.get(orderId);
-      if (ex && !trackingData && apiTs > 0 && storedTs > 0 && apiTs === storedTs) { successful++; continue; }
-
       const u = buildOrderUpdate(orderData, trackingData, ex || null);
       const vl = orderData.vendor ? (vlMap.get(String(orderData.vendor).toLowerCase()) || vlMap.get(orderData.vendor)) : null;
       if (u.isNew) { if (vl) u.update.$setOnInsert.vendor_lead_id = vl; ops.push({ updateOne: { ...u, upsert: true } }); }
@@ -111,10 +118,10 @@ const processTrackingBatch = async (job) => {
   const TERMINAL_GRACE_MS = (parseInt(process.env.NEPALCAN_ORDER_TERMINAL_GRACE_DAYS) || 10) * 24 * 60 * 60 * 1000;
   const graceCutoff = new Date(Date.now() - TERMINAL_GRACE_MS);
 
-  const filter = {
+  const baseFilter = {
     // Active orders OR terminal orders still within the grace period
     $or: [
-      { orderStatus: { $in: ['Pending', 'Processing', 'Shipped', 'Hold'] } },
+      { orderStatus: { $in: ['Pending', 'Hold', 'Confirmed', 'Processing', 'Shipped'] } },
       { orderStatus: 'Delivered', deliveredAt: { $gte: graceCutoff } },
       { orderStatus: 'Cancelled', cancelledAt: { $gte: graceCutoff } },
       { orderStatus: 'Returned', returnedAt: { $gte: graceCutoff } },
@@ -123,10 +130,14 @@ const processTrackingBatch = async (job) => {
     ],
     createdAt: { $gte: from }
   };
+  const filter = { ...baseFilter };
   if (job.last_processed_id) filter._id = { $gt: job.last_processed_id };
-  const batch = await NepalcanOrder.find(filter).sort({ _id: 1 }).limit(TRACKING_LIMIT)
-    .select('_id orderId orderStatus customer totalAmount statusHistory rawData trackingData processingAt shippedAt deliveredAt cancelledAt returnedAt').lean();
-  if (!batch.length) return { done: true, successful: 0, failed: 0, count: 0 };
+  const [batch, totalActive] = await Promise.all([
+    NepalcanOrder.find(filter).sort({ _id: 1 }).limit(TRACKING_LIMIT)
+      .select('_id orderId orderStatus customer totalAmount statusHistory rawData trackingData confirmedAt processingAt shippedAt deliveredAt cancelledAt returnedAt').lean(),
+    NepalcanOrder.countDocuments(baseFilter)
+  ]);
+  if (!batch.length) return { done: true, totalApi: totalActive, successful: 0, failed: 0, count: 0 };
   const { deriveStatusFromTracking, extractStatusTimeline, resolveStatus } = require('./nepalcanOrderSyncService');
   const { lifecycleFields, mergeStatusHistory, processingDurationHours } = require('../utils/orderLifecycle');
   const trackingMap = await batchFetchTracking(batch.map(o => o.orderId), TRACKING_CONCURRENCY);
@@ -153,7 +164,7 @@ const processTrackingBatch = async (job) => {
         if (tl.length) {
           set.statusHistory = mergeStatusHistory(order.statusHistory || [], tl);
           const lifecycle = lifecycleFields({ ...order, statusHistory: set.statusHistory, trackingData: td });
-          for (const field of ['processingAt', 'shippedAt', 'deliveredAt', 'cancelledAt', 'returnedAt']) {
+          for (const field of ['confirmedAt', 'processingAt', 'shippedAt', 'deliveredAt', 'cancelledAt', 'returnedAt']) {
             if (lifecycle[field]) set[field] = lifecycle[field];
           }
         }
@@ -168,19 +179,39 @@ const processTrackingBatch = async (job) => {
   if (statChanges.length) await require('./nepalcanOrderStatsService').applyOrderChanges(statChanges);
   const lastId = String(batch[batch.length - 1]._id);
   job.last_processed_id = lastId;
-  return { done: batch.length < TRACKING_LIMIT, last_processed_id: lastId, successful, failed, count: batch.length };
+  return { done: batch.length < TRACKING_LIMIT, totalApi: totalActive, last_processed_id: lastId, successful, failed, count: batch.length };
 };
 
-// --- DETAILS: cursor-walk all orders by _id, fetch detailData only for those missing it.
-// Always advances by _id so the phase terminates regardless of whether API returns data.
+// --- DETAILS: cursor-walk only orders that still need details, with retry cap.
 const processDetailsBatch = async (job) => {
-  const filter = { nepalcanId: { $exists: true, $ne: null } };
+  const { from } = getOrderSyncWindow();
+  const staleCutoff = new Date(Date.now() - DETAILS_STALE_DAYS * 24 * 60 * 60 * 1000);
+  const needDetailFilter = {
+    nepalcanId: { $exists: true, $ne: null },
+    createdAt: { $gte: from },
+    detailFetchAttempts: { $not: { $gte: DETAIL_MAX_ATTEMPTS } },
+    $or: [
+      { detailData: null },
+      { detailData: { $exists: false } },
+      // Only refresh existing details when their fetch timestamp is known and
+      // stale; legacy rows with detailData but no detailFetchedAt are treated
+      // as stale so they get a fetch timestamp and fresh payload once.
+      { detailData: { $ne: null }, detailFetchedAt: { $lt: staleCutoff } },
+      { detailData: { $ne: null }, detailFetchedAt: null },
+      { detailData: { $ne: null }, detailFetchedAt: { $exists: false } }
+    ]
+  };
+  const filter = { ...needDetailFilter };
   if (job.last_processed_id) filter._id = { $gt: job.last_processed_id };
-  const batch = await NepalcanOrder.find(filter).sort({ _id: 1 }).limit(DETAILS_LIMIT)
-    .select('_id orderId nepalcanId detailData detailFetchedAt').lean();
-  if (!batch.length) return { done: true, successful: 0, failed: 0, count: 0 };
+  const [batch, totalNeeded] = await Promise.all([
+    NepalcanOrder.find(filter).sort({ _id: 1 }).limit(DETAILS_LIMIT)
+      .select('_id orderId nepalcanId detailData detailFetchedAt detailFetchAttempts').lean(),
+    NepalcanOrder.countDocuments(needDetailFilter)
+  ]);
+  if (!batch.length) return { done: true, totalApi: totalNeeded, successful: 0, failed: 0, count: 0 };
 
-  const needsFetch = batch.filter(o => !o.detailData && !o.detailFetchedAt);
+  // Every row in the filter is either missing details or stale past the TTL.
+  const needsFetch = batch;
   const ops = [];
   let successful = 0, failed = 0;
   const groups = needsFetch.length ? await loadGroups().catch(() => []) : [];
@@ -214,13 +245,16 @@ const processDetailsBatch = async (job) => {
               ncmDestinationBranch: ncm.ncmDestinationBranch,
             }, { groups });
           } catch (_) {}
+          const now = new Date();
           ops.push({
             updateOne: {
               filter: { _id: o._id },
               update: {
                 $set: {
                   detailData: detail,
-                  detailFetchedAt: new Date(),
+                  detailFetchedAt: now,
+                  detailLastAttemptAt: now,
+                  detailFetchAttempts: 0,
                   originBranch: detail.originBranch ?? null,
                   originBranchName: detail.originBranchName ?? null,
                   destinationBranch: detail.destinationBranch ?? null,
@@ -234,20 +268,26 @@ const processDetailsBatch = async (job) => {
           });
           successful++;
         } else {
-          ops.push({ updateOne: { filter: { _id: o._id }, update: { $set: { detailFetchedAt: new Date() } } } });
+          const now = new Date();
+          ops.push({
+            updateOne: {
+              filter: { _id: o._id },
+              update: {
+                $inc: { detailFetchAttempts: 1 },
+                $set: { detailFetchedAt: null, detailLastAttemptAt: now }
+              }
+            }
+          });
           failed++;
           pushError(job, o?.orderId, result.reason?.message);
         }
       }
     }
   }
-  // Count already-done orders as successful so totals are accurate
-  successful += batch.length - needsFetch.length;
-
   if (ops.length) await NepalcanOrder.bulkWrite(ops, { ordered: false });
   const lastId = String(batch[batch.length - 1]._id);
   job.last_processed_id = lastId;
-  return { done: batch.length < DETAILS_LIMIT, last_processed_id: lastId, successful, failed, count: batch.length };
+  return { done: batch.length < DETAILS_LIMIT, totalApi: totalNeeded, last_processed_id: lastId, successful, failed, count: batch.length };
 };
 
 // --- VENDORS: ONE API page (default 25), bulkWrite + bulk Activity ---
@@ -273,6 +313,57 @@ const buildLeadData = (v) => {
   };
 };
 
+// Preloaded fuzzy-match index: avoids running a regex $or scan against the
+// entire leads collection on every vendor page.
+let fuzzyLeadIndex = null;
+let fuzzyLeadIndexAt = 0;
+const FUZZY_INDEX_TTL_MS = 30 * 1000;
+const fuzzyConvertedIds = new Set();
+
+const addToIndex = (map, key, lead) => {
+  if (!key) return;
+  const bucket = map.get(key);
+  if (bucket) bucket.push(lead);
+  else map.set(key, [lead]);
+};
+
+const getFuzzyLeadIndex = async () => {
+  if (fuzzyLeadIndex && Date.now() - fuzzyLeadIndexAt < FUZZY_INDEX_TTL_MS) return fuzzyLeadIndex;
+  const { normEmail, normPhone, normName } = require('./nepalcanVendorSyncService');
+  const leads = await Lead.find({
+    $and: [
+      { $or: [{ nepalcanId: { $exists: false } }, { nepalcanId: null }] },
+      { $or: [{ type: 'lead' }, { type: { $exists: false } }] }
+    ]
+  }).select('_id business_name email phone lead_status last_nepalcan_status converted_at').lean();
+  const index = { byName: new Map(), byEmail: new Map(), byPhone: new Map() };
+  for (const lead of leads) {
+    addToIndex(index.byName, normName(lead.business_name), lead);
+    addToIndex(index.byEmail, normEmail(lead.email), lead);
+    addToIndex(index.byPhone, normPhone(lead.phone), lead);
+  }
+  fuzzyLeadIndex = index;
+  fuzzyLeadIndexAt = Date.now();
+  fuzzyConvertedIds.clear();
+  return index;
+};
+
+const getFuzzyCandidates = (index, vendor) => {
+  const { normEmail, normPhone, normName } = require('./nepalcanVendorSyncService');
+  const seen = new Map();
+  const collect = (list) => {
+    for (const lead of list || []) {
+      const id = String(lead._id);
+      if (fuzzyConvertedIds.has(id) || seen.has(id)) continue;
+      seen.set(id, lead);
+    }
+  };
+  collect(index.byName.get(normName(vendor.name)));
+  collect(index.byEmail.get(normEmail(vendor.email)));
+  collect(index.byPhone.get(normPhone(vendor.phone)));
+  return [...seen.values()];
+};
+
 const processVendorsPage = async (job, token, userId) => {
   const page = job.current_page || 1;
   const raw = await fetchVendorsPage(token, page);
@@ -286,29 +377,9 @@ const processVendorsPage = async (job, token, userId) => {
     .select('_id nepalcanId lead_status last_nepalcan_status converted_at').lean();
   const exMap = new Map(existingLeads.map(e => [String(e.nepalcanId), e]));
   // ponytail: fuzzy pool so batch path converts instead of duplicating null-nepalcanId leads
-  const { normEmail, normPhone, normName, rankCandidate } = require('./nepalcanVendorSyncService');
+  const { rankCandidate } = require('./nepalcanVendorSyncService');
   const unmatched = vendors.filter(v => !exMap.has(String(v._id)));
-  let fuzzyPool = [];
-  if (unmatched.length) {
-    const ors = [];
-    for (const v of unmatched) {
-      const nn = normName(v.name);
-      if (nn) ors.push({ business_name: { $regex: `^${nn.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}$`, $options: 'i' } });
-      const ne = normEmail(v.email);
-      if (ne) ors.push({ email: ne });
-      const np = normPhone(v.phone);
-      if (np) ors.push({ phone: np });
-    }
-    if (ors.length) {
-      fuzzyPool = await Lead.find({
-        $and: [
-          { $or: [{ nepalcanId: { $exists: false } }, { nepalcanId: null }] },
-          { $or: [{ type: 'lead' }, { type: { $exists: false } }] },
-          { $or: ors }
-        ]
-      }).select('_id business_name email phone lead_status last_nepalcan_status converted_at').lean();
-    }
-  }
+  const fuzzyIndex = unmatched.length ? await getFuzzyLeadIndex() : null;
   const bulkOps = [], activities = [];
   let successful = 0, failed = 0, converted = 0;
   const claimedNids = new Set();
@@ -328,7 +399,7 @@ const processVendorsPage = async (job, token, userId) => {
           activities.push({ lead_id: ex._id, user_id: syncUserId, activity_type: 'status_change', description: `Pipeline changed (sync): ${prev} → ${leadData.lead_status}`, status: 'completed' });
       } else {
         // ponytail: same-_id convert before upsert-new — never a second account
-        const ranked = fuzzyPool
+        const ranked = (fuzzyIndex ? getFuzzyCandidates(fuzzyIndex, v) : [])
           .filter(c => !claimedNids.has(String(c._id)))
           .map(c => ({ c, r: rankCandidate(c, v) }))
           .filter(x => x.r > 0)
@@ -336,6 +407,7 @@ const processVendorsPage = async (job, token, userId) => {
         if (ranked.length && !(ranked.length > 1 && ranked[0].r === ranked[1].r)) {
           const c = ranked[0].c;
           claimedNids.add(String(c._id));
+          fuzzyConvertedIds.add(String(c._id));
           const prev = c.last_nepalcan_status;
           const set = (c.lead_status === 'Active Seller' && leadData.lead_status !== 'Active Seller')
             ? { business_name: leadData.business_name, contact_person: leadData.contact_person, email: leadData.email, phone: leadData.phone, location: leadData.location, expected_product_count: leadData.expected_product_count, is_verified: leadData.is_verified, verification_status: leadData.verification_status, onboarding_stage: leadData.onboarding_stage, activation_status: leadData.activation_status, nepalcanId: leadData.nepalcanId, vendorCanId: leadData.vendorCanId, vendorSlug: leadData.vendorSlug, rawData: leadData.rawData, type: 'vendor', last_nepalcan_status: leadData.lead_status, updated_at: now }
@@ -397,7 +469,7 @@ const processNcmPortalBatch = async (job) => {
   const limit = Math.min(parseInt(process.env.NCM_SYNC_BATCH_SIZE) || 75, 200);
   const statuses = Array.isArray(job.payload?.ncmStatuses) && job.payload.ncmStatuses.length
     ? job.payload.ncmStatuses
-    : ['Pending', 'Hold', 'Processing', 'Shipped', 'Cancelled', 'Returned', 'Returning', 'Return Processing', 'Return Delivered'];
+    : ['Pending', 'Hold', 'Confirmed', 'Processing', 'Shipped', 'Cancelled', 'Returned', 'Returning', 'Return Processing', 'Return Delivered'];
 
   const result = await syncProcessingOrdersFromPortal({
     limit,
@@ -414,7 +486,7 @@ const processNcmPortalBatch = async (job) => {
     successful: (result.synced || 0) + (result.skipped || 0),
     failed: result.failed || 0,
     count,
-    totalApi: result.total || 0
+    totalApi: result.eligibleTotal || result.total || 0
   };
 };
 

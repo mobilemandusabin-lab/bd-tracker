@@ -1,4 +1,5 @@
 const STATUS_FIELD = {
+  Confirmed: 'confirmedAt',
   Processing: 'processingAt',
   Shipped: 'shippedAt',
   Delivered: 'deliveredAt',
@@ -7,6 +8,7 @@ const STATUS_FIELD = {
 };
 
 const TRACKING_PROCESS_STATUS = {
+  confirmed: 'Confirmed',
   processing: 'Processing',
   shipped: 'Shipped',
   delivered: 'Delivered',
@@ -82,6 +84,7 @@ const trackingEvents = (trackingData) => {
     if (value.includes('cancel')) return 'Cancelled';
     if (value.includes('shipment dispatched') || value.includes('shipment arrived') || value.includes('sent for delivery') || value.includes('shipped')) return 'Shipped';
     if (value.includes('order dispatched') || value.includes('dropoff collected') || value.includes('pickup completed') || value.includes('processing')) return 'Processing';
+    if (value.includes('order confirmed') || value === 'confirmed') return 'Confirmed';
     if (value.includes('order created') || value.includes('pending')) return 'Pending';
     return null;
   };
@@ -112,31 +115,44 @@ const statusEvent = (order, status) => {
   const trackingEvent = trackingEvents(order?.trackingData)
     .filter(event => event.status === status)
     .sort((a, b) => a.timestamp - b.timestamp)[0];
-  const at = trackingEvent?.timestamp || explicit || historyEvent?.timestamp || null;
-  if (!at) return { at: null, source: 'missing', accuracy: 'unknown' };
+  if (!explicit && !trackingEvent && !historyEvent) {
+    return { at: null, source: 'missing', accuracy: 'unknown' };
+  }
 
-  if (trackingEvent) return { at, source: trackingEvent.source, accuracy: trackingEvent.accuracy };
+  // Explicit lifecycle fields are the persisted first-transition timestamps
+  // (e.g. deliveredAt). They win over a possibly-estimated tracking/logistics
+  // observation, which is only used while a legacy row has no explicit date.
+  if (explicit) {
+    return {
+      at: explicit,
+      source: historyEvent?.source || trackingEvent?.source || 'lifecycle_field',
+      accuracy: historyEvent?.accuracy || trackingEvent?.accuracy || 'estimated'
+    };
+  }
+  if (trackingEvent) return { at: trackingEvent.timestamp, source: trackingEvent.source, accuracy: trackingEvent.accuracy };
 
   return {
-    at,
-    source: historyEvent?.source || 'legacy',
-    accuracy: historyEvent?.accuracy || 'estimated'
+    at: historyEvent.timestamp,
+    source: historyEvent.source,
+    accuracy: historyEvent.accuracy
   };
 };
 
 const lifecycleFields = (order) => {
+  const confirmed = statusEvent(order, 'Confirmed');
   const processing = statusEvent(order, 'Processing');
   const shipped = statusEvent(order, 'Shipped');
   const delivered = statusEvent(order, 'Delivered');
   const cancelled = statusEvent(order, 'Cancelled');
   const returned = statusEvent(order, 'Returned');
   return {
+    confirmedAt: confirmed.at,
     processingAt: processing.at,
     shippedAt: shipped.at,
     deliveredAt: delivered.at,
     cancelledAt: cancelled.at,
     returnedAt: returned.at,
-    dateQuality: { processing, shipped, delivered, cancelled, returned }
+    dateQuality: { confirmed, processing, shipped, delivered, cancelled, returned }
   };
 };
 
@@ -152,6 +168,7 @@ const statusAt = (order, cutoff) => {
     ...(Array.isArray(order?.statusHistory) ? order.statusHistory : []),
     ...(order?.createdAt ? [{ status: 'Pending', timestamp: order.createdAt, source: 'created_at', accuracy: 'exact' }] : []),
     ...[
+      ['Confirmed', dates.confirmedAt],
       ['Processing', dates.processingAt],
       ['Shipped', dates.shippedAt],
       ['Delivered', dates.deliveredAt],

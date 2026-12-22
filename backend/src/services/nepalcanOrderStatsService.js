@@ -376,7 +376,7 @@ const getOrderSummary = async () => {
 
   const totalOrders = Object.values(counts).reduce((sum, n) => sum + n, 0);
   const deliveredOrders = counts.Delivered;
-  const processingOrders = counts.Pending + counts.Processing;
+  const processingOrders = counts.Pending + counts.Confirmed + counts.Processing;
   const totalRevenue = stats.revenue || 0;
 
   return {

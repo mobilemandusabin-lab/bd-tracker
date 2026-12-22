@@ -139,7 +139,7 @@ const normalizeOrderRecord = (record) => {
   order._id = order._id || order.id || order.orderId;
   order.orderStatus = order.orderStatus || order.status;
   if (typeof order.orderStatus === 'string') {
-    const statusMap = { pending: 'Pending', hold: 'Hold', processing: 'Processing', confirmed: 'Processing', shipped: 'Shipped', delivered: 'Delivered', cancelled: 'Cancelled', canceled: 'Cancelled', returned: 'Returned' };
+    const statusMap = { pending: 'Pending', hold: 'Hold', confirmed: 'Confirmed', processing: 'Processing', shipped: 'Shipped', delivered: 'Delivered', cancelled: 'Cancelled', canceled: 'Cancelled', returned: 'Returned' };
     order.orderStatus = statusMap[order.orderStatus.trim().toLowerCase()] || order.orderStatus;
   }
   order.createdAt = order.createdAt || order.created_at || order.orderDate || order.order_date;

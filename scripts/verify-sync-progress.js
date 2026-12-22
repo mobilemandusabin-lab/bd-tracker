@@ -24,9 +24,22 @@ for (const [job, done, want, name] of cases) assert.strictEqual(calcProgress(job
 const update = { lease_until: null, worker_id: null };
 assert.strictEqual(update.lease_until, null, 'lease released');
 
-console.log('SYNC_PROGRESS_OK — 5 cases passed');
+// Pipeline order contract: full sync runs orders → tracking → ncm_portal →
+// details → vendors. Service branches are managed separately.
+const fs = require('fs');
+const path = require('path');
+const syncSource = fs.readFileSync(path.join(__dirname, '..', 'backend/src/controllers/syncController.js'), 'utf8');
+assert.match(
+  syncSource,
+  /const PHASES = \['orders', 'tracking', 'ncm_portal', 'details', 'vendors'\];/,
+  'unified pipeline phase order must remain orders → tracking → ncm_portal → details → vendors'
+);
+assert.match(syncSource, /TICK_BUDGET_MS = clamp\(envInt\('SYNC_TICK_BUDGET_MS', 90000\), 5000, 110000\)/, 'tick budget default');
+assert.match(syncSource, /exports\.kickSync = async[\s\S]{0,1200}launchRunner\(/, 'kick returns after launching background runner');
+
+console.log('SYNC_PROGRESS_OK — 5 progress cases, phase order, budget, and background kick checks passed');
 console.log('Real-sync checks (run in mongosh):');
 console.log('  db.syncjobs.find().sort({updatedAt:-1}).limit(3).toArray()');
 console.log('  db.nepalcansynclogs.find().sort({createdAt:-1}).limit(5,{durationMs:1,ordersSynced:1,type:1,success:1})');
 console.log('  db.nepalcanorders.countDocuments(); db.leads.countDocuments({type:"vendor"})');
-console.log('Pinger: curl "$API/api/sync/kick?key=$KEY&type=full" every 60-90s; expect processed climbing, phase orders→tracking→vendors→branches.');
+console.log('Pinger: cron-job.org calls /api/cron/sync every 2 min (or curl "$API/api/sync/kick?key=$KEY&type=full"); expect processed climbing across phases orders→tracking→ncm_portal→details→vendors; each tick resumes from the last checkpoint. Branches sync separately.');

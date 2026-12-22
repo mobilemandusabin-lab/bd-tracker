@@ -4,7 +4,7 @@ const statusHistorySchema = new mongoose.Schema({
   status: {
     type: String,
     required: true,
-    enum: ['Pending', 'Hold', 'Processing', 'Shipped', 'Delivered', 'Cancelled', 'Returned', 'Returning', 'Return Processing', 'Return Delivered']
+    enum: ['Pending', 'Hold', 'Confirmed', 'Processing', 'Shipped', 'Delivered', 'Cancelled', 'Returned', 'Returning', 'Return Processing', 'Return Delivered']
   },
   timestamp: {
     type: Date,
@@ -12,7 +12,7 @@ const statusHistorySchema = new mongoose.Schema({
   },
   source: {
     type: String,
-    enum: ['commerce_api', 'logistics_api', 'manual', 'observed', 'legacy'],
+    enum: ['commerce_api', 'logistics_api', 'ncm_portal', 'manual', 'observed', 'legacy'],
     default: 'legacy'
   },
   accuracy: {
@@ -123,8 +123,7 @@ const nepalcanOrderSchema = new mongoose.Schema({
   },
   orderStatus: {
     type: String,
-    // 'Confirmed' appears in Nepalcan API responses and is treated as Processing.
-    // It is kept in the enum so existing DB rows don't fail validation on read.
+    // Confirmed is a first-class lifecycle state (Pending -> Confirmed -> Delivered).
     enum: ['Pending', 'Hold', 'Processing', 'Confirmed', 'Shipped', 'Delivered', 'Cancelled', 'Returned', 'Returning', 'Return Processing', 'Return Delivered'],
     default: 'Pending'
   },
@@ -154,6 +153,7 @@ const nepalcanOrderSchema = new mongoose.Schema({
   },
   // Lifecycle dates are deliberately separate from createdAt. Revenue and
   // status-event reporting must use these dates, not the order placement date.
+  confirmedAt: { type: Date, default: null },
   processingAt: { type: Date, default: null },
   shippedAt: { type: Date, default: null },
   deliveredAt: { type: Date, default: null },
@@ -185,6 +185,15 @@ const nepalcanOrderSchema = new mongoose.Schema({
     default: null
   },
   detailFetchedAt: {
+    type: Date,
+    default: null
+  },
+  // Retry tracking for failed detail fetches; failures must not be marked as fetched.
+  detailFetchAttempts: {
+    type: Number,
+    default: 0
+  },
+  detailLastAttemptAt: {
     type: Date,
     default: null
   },
@@ -253,6 +262,7 @@ nepalcanOrderSchema.methods.getTotalFulfillmentTime = function() {
 
 // Indexes for analytics queries
 nepalcanOrderSchema.index({ orderStatus: 1, createdAt: -1 });
+nepalcanOrderSchema.index({ orderStatus: 1, ncmPortalSyncedAt: 1 });
 nepalcanOrderSchema.index({ vendor_lead_id: 1 });
 nepalcanOrderSchema.index({ createdAt: -1 });
 nepalcanOrderSchema.index({ deliveredAt: -1 });
