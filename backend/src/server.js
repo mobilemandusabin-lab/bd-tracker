@@ -12,6 +12,7 @@ const app = require('./app');
 const seedPipelineStages = require('./services/pipelineStageSeeder');
 const seedExtensionVersion = require('./services/extensionSeeder');
 const { startSnapshotScheduler } = require('./services/snapshotScheduler');
+const { startAnalyticsScheduler } = require('./services/analyticsService');
 
 const port = process.env.PORT || 5000;
 const server = app.listen(port, '0.0.0.0', async () => {
@@ -19,6 +20,7 @@ const server = app.listen(port, '0.0.0.0', async () => {
   await seedPipelineStages();
   await seedExtensionVersion();
   startSnapshotScheduler();
+  startAnalyticsScheduler();
 
   // Release stale worker leases on startup so cron can reclaim them —
   // never run sync work from startup itself. SyncJob in MongoDB is source of truth.

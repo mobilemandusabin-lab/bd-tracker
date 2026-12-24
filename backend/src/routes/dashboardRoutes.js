@@ -18,6 +18,9 @@ router.get('/bd-leaderboard/:bdId/drill-down', requirePermission('analytics.lead
 router.get('/export-report', requirePermission('analytics.export'), dashboardController.getFullExportReport);
 router.post('/bulk-upload', requirePermission('leads.upload'), dashboardController.bulkUploadLeads);
 router.get('/analytics', dashboardController.getAnalytics);
+router.get('/analytics/summary', dashboardController.getAnalyticsSummary);
+router.get('/bdm-analytics', requirePermission('analytics.view'), dashboardController.getBdmAnalytics);
+router.post('/analytics/rebuild', dashboardController.rebuildAnalyticsSnapshots);
 router.get('/my-analytics', dashboardController.getMyAnalytics);
 router.get('/day-detail', requirePermission('dashboard.day-detail'), dashboardController.getDayDetail);
 router.get('/day-compare', requirePermission('dashboard.day-compare'), dashboardController.getDayCompare);

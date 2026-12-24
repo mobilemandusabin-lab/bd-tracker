@@ -17,6 +17,7 @@ import SettingsPage from './pages/SettingsPage';
 import VendorManagementPage from './pages/VendorManagementPage';
 import ActiveSellersPage from './pages/ActiveSellersPage';
 import AnalyticsPage from './pages/AnalyticsPage';
+import BdmAnalyticsPage from './pages/BdmAnalyticsPage';
 import BDTierPage from './pages/BDTierPage';
 import BDLeaderboardDetailPage from './pages/BDLeaderboardDetailPage';
 import ReportsPage from './pages/ReportsPage';
@@ -112,6 +113,11 @@ function App() {
               </ProtectedRoute>
             } />
             <Route path="analytics" element={<AnalyticsPage />} />
+            <Route path="bdm-analytics" element={
+              <ProtectedRoute permissions={['analytics.view']}>
+                <BdmAnalyticsPage />
+              </ProtectedRoute>
+            } />
             <Route path="analytics/leaderboard/:bdId" element={<BDLeaderboardDetailPage />} />
             <Route path="extension" element={
               <ProtectedRoute permissions={['extension.view']}>

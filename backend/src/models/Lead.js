@@ -287,6 +287,7 @@ leadSchema.index({ lead_status: 1 });
 leadSchema.index({ assigned_user: 1 });
 leadSchema.index({ assigned_user: 1, created_at: -1 });
 leadSchema.index({ created_at: -1 });
+leadSchema.index({ created_at: 1, lead_status: 1 });
 leadSchema.index({ type: 1, created_at: -1 });
 leadSchema.index({ converted_at: -1 });
 leadSchema.index({ drop_date: -1 });

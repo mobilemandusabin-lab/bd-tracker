@@ -35,38 +35,39 @@ router.patch('/follow-ups/:orderId/manual-ncm-id', requirePermission('followup_o
 router.patch('/follow-ups/:orderId/resolve-issue', requirePermission('followup_operations.view'), resolveFollowUpIssue);
 router.patch('/follow-ups/:orderId/dismiss', requirePermission('followup_operations.view'), dismissFollowUpOrder);
 
-// Remaining routes require nepalcan permission
-router.use(requirePermission('nepalcan.manage'));
+// Reads use nepalcan.view so read-only analytics access does not grant writes.
+const canView = requirePermission('nepalcan.view');
+const canManage = requirePermission('nepalcan.manage');
 
 // Sync is handled by POST /api/v1/nepalcan/sync-all or cron /api/cron/sync
 
 // Sync Nepalcan orders only
-router.post('/sync', syncNepalcanOrders);
+router.post('/sync', canManage, syncNepalcanOrders);
 
 // Sync NCM portal external logistics (Processing orders with external IDs only)
-router.post('/sync-external-logistics', syncExternalLogistics);
+router.post('/sync-external-logistics', canManage, syncExternalLogistics);
 
 // Get orders with filtering
-router.get('/orders', getNepalcanOrders);
+router.get('/orders', canView, getNepalcanOrders);
 
 // Get statistics and processing times
-router.get('/stats', getNepalcanStats);
+router.get('/stats', canView, getNepalcanStats);
 
 // Whole-dataset running totals for the sales dashboard cards/charts
-router.get('/summary', getNepalcanOrderSummary);
-router.post('/summary/rebuild', rebuildNepalcanOrderStats);
+router.get('/summary', canView, getNepalcanOrderSummary);
+router.post('/summary/rebuild', canManage, rebuildNepalcanOrderStats);
 
 // Get comprehensive analytics
-router.get('/analytics', getNepalcanAnalytics);
+router.get('/analytics', canView, getNepalcanAnalytics);
 
 // Get monthly aggregated data
-router.get('/monthly', getMonthlyData);
+router.get('/monthly', canView, getMonthlyData);
 
 // Get daily sales by date (createdAt, excl Cancelled) — date-wise like vendor daily report
-router.get('/daily', getDailySalesData);
+router.get('/daily', canView, getDailySalesData);
 
 // Get single order by ID with status history
-router.get('/order/:id', getNepalcanOrderById);
+router.get('/order/:id', canView, getNepalcanOrderById);
 
 // Update a Nepalcan order manually (orderId locked, statusHistory preserved)
 router.put('/order/:id', requirePermission('nepalcan.orders-edit'), updateNepalcanOrder);
@@ -75,23 +76,23 @@ router.put('/order/:id', requirePermission('nepalcan.orders-edit'), updateNepalc
 router.post('/recalculate-revenue', requirePermission('nepalcan.orders-edit'), recalculateRevenue);
 
 // Fetch orders directly from Nepalcan API
-router.post('/fetch', fetchFromNepalcan);
+router.post('/fetch', canManage, fetchFromNepalcan);
 
 // Get last sync log
-router.get('/sync-log/last', getLastSyncLog);
+router.get('/sync-log/last', canView, getLastSyncLog);
 
 // Get recent sync logs
-router.get('/sync-logs', getSyncLogs);
+router.get('/sync-logs', canView, getSyncLogs);
 
 // Get order tracking details from external logistics API
-router.get('/tracking/:orderId', getOrderTracking);
+router.get('/tracking/:orderId', canView, getOrderTracking);
 
 // Delivery charge audit
-router.post('/audit', runAudit);
-router.get('/audit', getAuditResults);
-router.post('/audit/dismiss', dismissAuditOrder);
-router.delete('/audit/dismiss/:orderId', undismissAuditOrder);
-router.get('/audit/dismissed', getDismissedOrders);
+router.post('/audit', canManage, runAudit);
+router.get('/audit', canView, getAuditResults);
+router.post('/audit/dismiss', canManage, dismissAuditOrder);
+router.delete('/audit/dismiss/:orderId', canManage, undismissAuditOrder);
+router.get('/audit/dismissed', canView, getDismissedOrders);
 
 // check-returns removed — enrichOrdersWithTracking runs during sync
 

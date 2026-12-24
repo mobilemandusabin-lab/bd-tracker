@@ -63,6 +63,9 @@ const Layout = () => {
         ...(hasPermission('analytics.view')
           ? [{ to: '/analytics', icon: BarChart3, label: 'Analytics' }]
           : []),
+        ...(hasPermission('analytics.view')
+          ? [{ to: '/bdm-analytics', icon: Activity, label: 'BDM Analytics' }]
+          : []),
       ]
     },
     {

@@ -8,6 +8,8 @@ const Goal = require('../models/Goal');
 const User = require('../models/User');
 const { toNepaliDateObject } = require('../utils/nepaliDate');
 const { statusDateExpression } = require('../utils/orderLifecycle');
+const analyticsService = require('../services/analyticsService');
+const bdmAnalyticsService = require('../services/bdmAnalyticsService');
 
 exports.getStats = async (req, res) => {
   try {
@@ -886,492 +888,55 @@ exports.bulkUploadLeads = async (req, res) => {
 exports.getAnalytics = async (req, res) => {
   try {
     const { period = 'all' } = req.query;
-    const now = new Date();
-    let startDate;
-    switch (period) {
-      case '30d': startDate = new Date(now - 30 * 24 * 60 * 60 * 1000); break;
-      case '90d': startDate = new Date(now - 90 * 24 * 60 * 60 * 1000); break;
-      case '6m': startDate = new Date(now - 180 * 24 * 60 * 60 * 1000); break;
-      case '1y': startDate = new Date(now - 365 * 24 * 60 * 60 * 1000); break;
-      case 'all': startDate = new Date(0); break;
-      default: startDate = new Date(0);
-    }
-
-    const dateFilter = { $gte: startDate };
-
-    const [
-      leadResult,
-      activityResult,
-      orderResult,
-      revenueBySource,
-      bdRevenueAgg,
-      lossByBD,
-      syncHealth,
-      syncTimeline,
-      allGoals,
-      allUsers
-    ] = await Promise.all([
-
-      // 1. Lead $facet — merges ~20 separate aggregations into 1
-      Lead.aggregate([
-        { $match: { created_at: dateFilter } },
-        { $facet: {
-          funnel: [
-            { $group: { _id: '$lead_status', count: { $sum: 1 } } },
-            { $sort: { count: -1 } }
-          ],
-          monthlyTrends: [
-            { $group: {
-              _id: { year: { $year: '$created_at' }, month: { $month: '$created_at' } },
-              created: { $sum: 1 },
-              converted: { $sum: { $cond: [{ $in: ['$lead_status', ['Activated', 'Active Seller']] }, 1, 0] } }
-            }},
-            { $sort: { '_id.year': 1, '_id.month': 1 } }
-          ],
-          sourceConversion: [
-            { $group: { _id: '$lead_source', total: { $sum: 1 }, converted: { $sum: { $cond: [{ $in: ['$lead_status', ['Activated', 'Active Seller']] }, 1, 0] } } } },
-            { $sort: { total: -1 } }
-          ],
-          categoryConversion: [
-            { $match: { category: { $exists: true, $ne: null } } },
-            { $group: { _id: '$category', total: { $sum: 1 }, converted: { $sum: { $cond: [{ $in: ['$lead_status', ['Activated', 'Active Seller']] }, 1, 0] } } } },
-            { $sort: { total: -1 } },
-            { $limit: 10 }
-          ],
-          dropReasons: [
-            { $match: { lead_status: 'Lost', drop_reason: { $exists: true, $ne: null } } },
-            { $group: { _id: '$drop_reason', count: { $sum: 1 } } },
-            { $sort: { count: -1 } }
-          ],
-          scoreDistribution: [
-            { $bucket: { groupBy: '$lead_score', boundaries: [0, 21, 41, 61, 81, 101], default: '100+', output: { count: { $sum: 1 } } } }
-          ],
-          avgConversionTime: [
-            { $match: { converted_at: { $exists: true, $ne: null } } },
-            { $project: { daysToConvert: { $divide: [{ $subtract: ['$converted_at', '$created_at'] }, 86400000] } } },
-            { $group: { _id: null, avgDays: { $avg: '$daysToConvert' }, minDays: { $min: '$daysToConvert' }, maxDays: { $max: '$daysToConvert' } } }
-          ],
-          vendorTrends: [
-            { $match: { type: 'vendor' } },
-            { $group: {
-              _id: { year: { $year: '$created_at' }, month: { $month: '$created_at' } },
-              total: { $sum: 1 },
-              verified: { $sum: { $cond: [{ $in: ['$lead_status', ['Activated', 'Active Seller', 'Verification']] }, 1, 0] } },
-              activeSellers: { $sum: { $cond: ['$active_seller', 1, 0] } }
-            }},
-            { $sort: { '_id.year': 1, '_id.month': 1 } }
-          ],
-          stageVelocity: [
-            { $match: { lead_status: { $ne: null } } },
-            { $group: {
-              _id: '$lead_status',
-              count: { $sum: 1 },
-              avgDaysInStage: { $avg: { $divide: [{ $subtract: ['$updated_at', '$created_at'] }, 86400000] } }
-            }},
-            { $sort: { count: -1 } }
-          ],
-          stageVelocityConverted: [
-            { $match: { converted_at: { $exists: true, $ne: null } } },
-            { $project: { totalDays: { $divide: [{ $subtract: ['$converted_at', '$created_at'] }, 86400000] } } },
-            { $bucket: { groupBy: '$totalDays', boundaries: [0, 7, 14, 30, 60, 90, 180, 365, 9999], default: '365+', output: { count: { $sum: 1 }, avgDays: { $avg: '$totalDays' } } } }
-          ],
-          lossBySource: [
-            { $match: { lead_status: 'Lost' } },
-            { $group: { _id: '$lead_source', count: { $sum: 1 } } },
-            { $sort: { count: -1 } }
-          ],
-          lossByCategory: [
-            { $match: { lead_status: 'Lost', category: { $exists: true, $ne: null } } },
-            { $group: { _id: '$category', count: { $sum: 1 } } },
-            { $sort: { count: -1 } },
-            { $limit: 10 }
-          ],
-          lossTimeline: [
-            { $match: { lead_status: 'Lost', drop_date: { $exists: true, $ne: null } } },
-            { $project: { daysToLoss: { $divide: [{ $subtract: ['$drop_date', '$created_at'] }, 86400000] } } },
-            { $bucket: { groupBy: '$daysToLoss', boundaries: [0, 7, 14, 30, 60, 90, 180, 365, 9999], default: '365+', output: { count: { $sum: 1 } } } }
-          ],
-          sourceROI: [
-            { $match: { lead_source: { $exists: true, $ne: null } } },
-            { $group: {
-              _id: '$lead_source',
-              total: { $sum: 1 },
-              converted: { $sum: { $cond: [{ $in: ['$lead_status', ['Activated', 'Active Seller']] }, 1, 0] } },
-              lost: { $sum: { $cond: [{ $eq: ['$lead_status', 'Lost'] }, 1, 0] } },
-              avgLeadScore: { $avg: '$lead_score' }
-            }},
-            { $addFields: { conversionRate: { $cond: [{ $gt: ['$total', 0] }, { $multiply: [{ $divide: ['$converted', '$total'] }, 100] }, 0] } } },
-            { $sort: { total: -1 } }
-          ],
-          bdMetrics: [
-            { $match: { assigned_user: { $exists: true, $ne: null } } },
-            { $group: {
-              _id: '$assigned_user',
-              totalLeads: { $sum: 1 },
-              converted: { $sum: { $cond: [{ $in: ['$lead_status', ['Activated', 'Active Seller']] }, 1, 0] } },
-              lost: { $sum: { $cond: [{ $eq: ['$lead_status', 'Lost'] }, 1, 0] } },
-              avgScore: { $avg: '$lead_score' }
-            }}
-          ],
-          summary: [
-            { $group: {
-              _id: null,
-              totalLeads: { $sum: 1 },
-              totalConverted: { $sum: { $cond: [{ $in: ['$lead_status', ['Activated', 'Active Seller']] }, 1, 0] } },
-              totalLost: { $sum: { $cond: [{ $eq: ['$lead_status', 'Lost'] }, 1, 0] } },
-              totalVendors: { $sum: { $cond: [{ $eq: ['$type', 'vendor'] }, 1, 0] } },
-              activeVendors: { $sum: { $cond: [{ $and: [{ $eq: ['$type', 'vendor'] }, '$active_seller'] }, 1, 0] } }
-            }}
-          ]
-        }}
-      ]),
-
-      // 2. Activity $facet — merges heatmap + activity counts into 1
-      Activity.aggregate([
-        { $match: { created_at: dateFilter } },
-        { $facet: {
-          activityHeatmap: [
-            { $group: { _id: { day: { $dayOfWeek: '$created_at' }, hour: { $hour: '$created_at' } }, count: { $sum: 1 } } }
-          ],
-          bdActivityCounts: [
-            { $group: { _id: '$user_id', activities: { $sum: 1 } } }
-          ]
-        }}
-      ]),
-
-      // 3. NepalcanOrder $facet — merges revenue, summary, cohorts into 1 (no $lookup queries)
-      NepalcanOrder.aggregate([
-        { $facet: {
-          revenueTrend: [
-            { $set: { _deliveredAt: statusDateExpression('Delivered') } },
-            { $match: { orderStatus: 'Delivered', _deliveredAt: dateFilter } },
-            { $group: { _id: { year: { $year: '$_deliveredAt' }, month: { $month: '$_deliveredAt' } }, revenue: { $sum: '$totalAmount' }, orders: { $sum: 1 } } },
-            { $sort: { '_id.year': 1, '_id.month': 1 } }
-          ],
-          totalRevenue: [
-            { $set: { _deliveredAt: statusDateExpression('Delivered') } },
-            { $match: { orderStatus: 'Delivered', _deliveredAt: dateFilter } },
-            { $group: { _id: null, total: { $sum: '$totalAmount' }, count: { $sum: 1 } } }
-          ],
-          customerFirstOrder: [
-            { $set: { _deliveredAt: statusDateExpression('Delivered') } },
-            { $match: { orderStatus: 'Delivered', _deliveredAt: dateFilter } },
-            { $group: { _id: '$customer', firstOrder: { $min: '$_deliveredAt' }, orderCount: { $sum: 1 }, totalSpent: { $sum: '$totalAmount' } } },
-            { $match: { orderCount: { $gt: 0 } } },
-            { $project: { firstOrderMonth: { $dateToString: { format: '%Y-%m', date: '$firstOrder' } }, orderCount: 1, totalSpent: 1, isRepeat: { $cond: [{ $gt: ['$orderCount', 1] }, true, false] } } },
-            { $group: { _id: '$firstOrderMonth', totalCustomers: { $sum: 1 }, repeatCustomers: { $sum: { $cond: ['$isRepeat', 1, 0] } }, avgOrders: { $avg: '$orderCount' }, avgSpent: { $avg: '$totalSpent' } } },
-            { $addFields: { retentionRate: { $cond: [{ $gt: ['$totalCustomers', 0] }, { $multiply: [{ $divide: ['$repeatCustomers', '$totalCustomers'] }, 100] }, 0] } } },
-            { $sort: { _id: 1 } }
-          ]
-        }}
-      ]),
-
-      // 4. Revenue by source (separate due to $lookup)
-      NepalcanOrder.aggregate([
-        { $set: { _deliveredAt: statusDateExpression('Delivered') } },
-        { $match: { orderStatus: 'Delivered', _deliveredAt: dateFilter } },
-        { $lookup: { from: 'leads', localField: 'vendor_lead_id', foreignField: '_id', as: 'lead' } },
-        { $unwind: { path: '$lead', preserveNullAndEmptyArrays: false } },
-        { $group: { _id: '$lead.lead_source', revenue: { $sum: '$totalAmount' }, orders: { $sum: 1 } } },
-        { $sort: { revenue: -1 } }
-      ]),
-
-      // 5. BD Revenue (separate due to $lookup)
-      NepalcanOrder.aggregate([
-        { $set: { _deliveredAt: statusDateExpression('Delivered') } },
-        { $match: { orderStatus: 'Delivered', _deliveredAt: dateFilter } },
-        { $lookup: { from: 'leads', localField: 'vendor_lead_id', foreignField: '_id', as: 'lead' } },
-        { $unwind: { path: '$lead', preserveNullAndEmptyArrays: false } },
-        { $match: { 'lead.assigned_user': { $exists: true, $ne: null } } },
-        { $group: { _id: '$lead.assigned_user', revenue: { $sum: '$totalAmount' }, orders: { $sum: 1 } } }
-      ]),
-
-      // 6. Loss by BD (separate due to $lookup)
-      Lead.aggregate([
-        { $match: { lead_status: 'Lost', created_at: dateFilter } },
-        { $group: { _id: '$assigned_user', count: { $sum: 1 } } },
-        { $lookup: { from: 'users', localField: '_id', foreignField: '_id', as: 'user' } },
-        { $unwind: { path: '$user', preserveNullAndEmptyArrays: true } },
-        { $project: { name: '$user.name', count: 1 } },
-        { $sort: { count: -1 } },
-        { $limit: 10 }
-      ]),
-
-      // 7. Sync health
-      SystemSyncLog.aggregate([
-        { $match: { createdAt: dateFilter } },
-        { $group: { _id: null, total: { $sum: 1 }, successful: { $sum: { $cond: ['$success', 1, 0] } }, failed: { $sum: { $cond: ['$success', 0, 1] } }, avgDurationMs: { $avg: '$durationMs' } } }
-      ]),
-
-      // 8. Sync timeline
-      SystemSyncLog.aggregate([
-        { $match: { createdAt: dateFilter } },
-        { $project: { date: { $dateToString: { format: '%Y-%m-%d', date: '$createdAt' } }, success: 1, durationMs: 1 } },
-        { $group: { _id: '$date', total: { $sum: 1 }, successful: { $sum: { $cond: ['$success', 1, 0] } }, avgDuration: { $avg: '$durationMs' } } },
-        { $sort: { _id: 1 } },
-        { $limit: 30 }
-      ]),
-
-      // 9. Active goals
-      Goal.find({ status: 'active', $or: [{ end_date: { $gte: now } }, { end_date: null }] })
-        .populate('assigned_to', 'name email')
-        .sort({ start_date: -1 }).lean(),
-
-      // 10. Active users
-      User.find({ role: { $in: ['user', 'admin'] }, status: 'active' })
-        .select('name role team').lean()
-    ]);
-
-    // --- Extract results from $facet outputs ---
-    const ld = leadResult[0] || {};
-    const funnel = ld.funnel || [];
-    const monthlyTrends = ld.monthlyTrends || [];
-    const sourceConversion = ld.sourceConversion || [];
-    const categoryConversion = ld.categoryConversion || [];
-    const dropReasons = ld.dropReasons || [];
-    const scoreDistribution = ld.scoreDistribution || [];
-    const avgConversionTime = ld.avgConversionTime || [];
-    const vendorTrends = ld.vendorTrends || [];
-    const stageVelocity = ld.stageVelocity || [];
-    const stageVelocityConverted = ld.stageVelocityConverted || [];
-    const lossBySource = ld.lossBySource || [];
-    const lossByCategory = ld.lossByCategory || [];
-    const lossTimeline = ld.lossTimeline || [];
-    const sourceROI = ld.sourceROI || [];
-    const bdMetrics = ld.bdMetrics || [];
-    const summary = ld.summary?.[0] || {};
-
-    const actData = activityResult[0] || {};
-    const activityHeatmap = actData.activityHeatmap || [];
-    const bdActivityCounts = actData.bdActivityCounts || [];
-
-    const ordData = orderResult[0] || {};
-    const revenueTrend = ordData.revenueTrend || [];
-    const totalRevenue = ordData.totalRevenue || [];
-    const customerFirstOrder = ordData.customerFirstOrder || [];
-
-    // Enrich sourceROI with revenue data
-    const revenueSourceMap = {};
-    for (const r of revenueBySource) {
-      if (r._id) revenueSourceMap[r._id] = r;
-    }
-    const enrichedSourceROI = sourceROI.map(s => ({
-      ...s,
-      revenue: revenueSourceMap[s._id]?.revenue || 0,
-      orders: revenueSourceMap[s._id]?.orders || 0
-    }));
-
-    // Build BD comparison data
-    const activityMap = {};
-    for (const a of bdActivityCounts) activityMap[a._id?.toString()] = a.activities;
-    const revenueMap = {};
-    for (const r of bdRevenueAgg) revenueMap[r._id?.toString()] = r;
-
-    const bdComparison = bdMetrics.map(m => {
-      const userId = m._id?.toString();
-      const rev = revenueMap[userId] || { revenue: 0, orders: 0 };
-      const userInfo = allUsers.find(u => u._id?.toString() === userId);
-      return {
-        user_id: userId,
-        user_name: userInfo?.name || 'Unknown',
-        user_team: userInfo?.team || '',
-        totalLeads: m.totalLeads,
-        converted: m.converted,
-        lost: m.lost,
-        conversionRate: m.totalLeads > 0 ? Math.round((m.converted / m.totalLeads) * 1000) / 10 : 0,
-        avgLeadScore: Math.round(m.avgScore || 0),
-        activities: activityMap[userId] || 0,
-        revenue: rev.revenue || 0,
-        orders: rev.orders || 0
-      };
-    });
-
-    const teamAvg = bdComparison.length > 0 ? {
-      totalLeads: Math.round(bdComparison.reduce((s, b) => s + b.totalLeads, 0) / bdComparison.length),
-      converted: Math.round(bdComparison.reduce((s, b) => s + b.converted, 0) / bdComparison.length),
-      conversionRate: Math.round(bdComparison.reduce((s, b) => s + b.conversionRate, 0) / bdComparison.length * 10) / 10,
-      avgLeadScore: Math.round(bdComparison.reduce((s, b) => s + b.avgLeadScore, 0) / bdComparison.length),
-      activities: Math.round(bdComparison.reduce((s, b) => s + b.activities, 0) / bdComparison.length),
-      revenue: Math.round(bdComparison.reduce((s, b) => s + b.revenue, 0) / bdComparison.length),
-      orders: Math.round(bdComparison.reduce((s, b) => s + b.orders, 0) / bdComparison.length)
-    } : {};
-
-    // Batch goal progress by unit type
-    const goalProgress = await computeGoalProgress(allGoals, now);
-
-    res.status(200).json({
-      status: 'success',
-      data: {
-        period,
-        summary: {
-          totalLeads: summary.totalLeads || 0,
-          totalConverted: summary.totalConverted || 0,
-          totalLost: summary.totalLost || 0,
-          totalVendors: summary.totalVendors || 0,
-          activeVendors: summary.activeVendors || 0,
-          conversionRate: summary.totalLeads > 0 ? ((summary.totalConverted / summary.totalLeads) * 100).toFixed(1) : 0,
-          totalRevenue: totalRevenue[0]?.total || 0,
-          totalOrders: totalRevenue[0]?.count || 0,
-          avgConversionDays: avgConversionTime[0]?.avgDays?.toFixed(1) || 0
-        },
-        funnel,
-        monthlyTrends,
-        sourceConversion,
-        categoryConversion,
-        dropReasons,
-        activityHeatmap,
-        revenueTrend,
-        scoreDistribution,
-        vendorTrends,
-        goals: goalProgress,
-        stageVelocity,
-        stageVelocityConverted,
-        lossAnalysis: { byBD: lossByBD, bySource: lossBySource, byCategory: lossByCategory, timeline: lossTimeline },
-        sourceROI: enrichedSourceROI,
-        syncHealth: syncHealth[0] || { total: 0, successful: 0, failed: 0, avgDurationMs: 0 },
-        syncTimeline,
-        bdComparison: { users: bdComparison, teamAvg },
-        customerCohorts: customerFirstOrder
-      }
-    });
+    const refresh = req.query?.refresh === '1' || req.query?.refresh === 'true';
+    const data = await analyticsService.getAnalyticsData(period, { refresh });
+    res.status(200).json({ status: 'success', data });
   } catch (err) {
     res.status(400).json({ status: 'fail', message: err.message });
   }
 };
 
-// Batched goal progress computation
-async function computeGoalProgress(goals, now) {
-  if (!goals.length) return [];
-
-  const result = new Map();
-
-  const leadGoals = goals.filter(g => ['leads', 'conversions'].includes(g.unit));
-  const activityGoals = goals.filter(g => ['activities', 'calls'].includes(g.unit));
-  const revenueGoals = goals.filter(g => g.unit === 'revenue');
-  const activatedVendorGoals = goals.filter(g => g.unit === 'activated_vendors');
-  const activeSellerGoals = goals.filter(g => g.unit === 'active_sellers');
-  const otherGoals = goals.filter(g => !['leads', 'conversions', 'activities', 'calls', 'revenue', 'activated_vendors', 'active_sellers'].includes(g.unit));
-
-  const runFacet = async (collection, goalsList, buildMatch) => {
-    if (!goalsList.length) return;
-    const facetStages = {};
-    for (let i = 0; i < goalsList.length; i++) {
-      const g = goalsList[i];
-      const match = buildMatch(g);
-      facetStages[`g${i}`] = [
-        { $match: match },
-        { $count: 'count' }
-      ];
-    }
-    const facetPipeline = Object.keys(facetStages).length > 0
-      ? [{ $facet: facetStages }]
-      : [];
-    if (facetPipeline.length) {
-      const data = (await collection.aggregate(facetPipeline))[0] || {};
-      for (let i = 0; i < goalsList.length; i++) {
-        result.set(goalsList[i]._id.toString(), data[`g${i}`]?.[0]?.count || 0);
-      }
-    }
-  };
-
-  await Promise.all([
-    runFacet(Lead, leadGoals, (g) => {
-      const userId = g.assigned_to?._id || g.assigned_to;
-      const gStart = g.start_date || new Date(0);
-      const gEnd = g.end_date ? new Date(Math.min(new Date(g.end_date).getTime(), now.getTime())) : now;
-      const match = { assigned_user: userId, created_at: { $gte: gStart, $lte: gEnd } };
-      if (g.unit === 'conversions') {
-        match.lead_status = { $in: ['Activated', 'Active Seller'] };
-      }
-      return match;
-    }),
-    runFacet(Activity, activityGoals, (g) => {
-      const userId = g.assigned_to?._id || g.assigned_to;
-      const gStart = g.start_date || new Date(0);
-      const gEnd = g.end_date ? new Date(Math.min(new Date(g.end_date).getTime(), now.getTime())) : now;
-      return { user_id: userId, created_at: { $gte: gStart, $lte: gEnd } };
-    })
-  ]);
-
-  // Revenue goals (separate due to $lookup)
-  if (revenueGoals.length > 0) {
-    const facetStages = {};
-    for (let i = 0; i < revenueGoals.length; i++) {
-      const g = revenueGoals[i];
-      const userId = g.assigned_to?._id || g.assigned_to;
-      const gStart = g.start_date || new Date(0);
-      const gEnd = g.end_date ? new Date(Math.min(new Date(g.end_date).getTime(), now.getTime())) : now;
-      facetStages[`g${i}`] = [
-        { $set: { _deliveredAt: statusDateExpression('Delivered') } },
-        { $match: { orderStatus: 'Delivered', _deliveredAt: { $gte: gStart, $lte: gEnd } } },
-        { $lookup: { from: 'leads', localField: 'vendor_lead_id', foreignField: '_id', as: 'lead' } },
-        { $unwind: { path: '$lead', preserveNullAndEmptyArrays: false } },
-        { $match: { 'lead.assigned_user': userId } },
-        { $group: { _id: null, total: { $sum: '$totalAmount' } } }
-      ];
-    }
-    const data = (await NepalcanOrder.aggregate([{ $facet: facetStages }]))[0] || {};
-    for (let i = 0; i < revenueGoals.length; i++) {
-      result.set(revenueGoals[i]._id.toString(), data[`g${i}`]?.[0]?.total || 0);
-    }
+exports.getAnalyticsSummary = async (req, res) => {
+  try {
+    const { period = 'all' } = req.query;
+    const data = await analyticsService.getAnalyticsSummary(period);
+    res.status(200).json({ status: 'success', data });
+  } catch (err) {
+    res.status(400).json({ status: 'fail', message: err.message });
   }
+};
 
-  // Activated vendor goals (separate due to $lookup)
-  if (activatedVendorGoals.length > 0) {
-    const facetStages = {};
-    for (let i = 0; i < activatedVendorGoals.length; i++) {
-      const g = activatedVendorGoals[i];
-      const userId = g.assigned_to?._id || g.assigned_to;
-      const gStart = g.start_date || new Date(0);
-      const gEnd = g.end_date ? new Date(Math.min(new Date(g.end_date).getTime(), now.getTime())) : now;
-      facetStages[`g${i}`] = [
-        { $match: { activity_type: 'status_change', description: { $regex: /→ Activated$/, $not: /Active Seller → Activated/ }, created_at: { $gte: gStart, $lte: gEnd } } },
-        { $lookup: { from: 'leads', localField: 'lead_id', foreignField: '_id', as: 'lead' } },
-        { $unwind: '$lead' },
-        { $match: { 'lead.assigned_user': userId } },
-        { $count: 'total' }
-      ];
-    }
-    const data = (await Activity.aggregate([{ $facet: facetStages }]))[0] || {};
-    for (let i = 0; i < activatedVendorGoals.length; i++) {
-      result.set(activatedVendorGoals[i]._id.toString(), data[`g${i}`]?.[0]?.total || 0);
-    }
+// GET /dashboard/bdm-analytics — unified sales + BD + operations analytics
+// with period-over-period and date-by-date comparison.
+exports.getBdmAnalytics = async (req, res) => {
+  try {
+    const data = await bdmAnalyticsService.buildBdmAnalytics({
+      from: req.query.from,
+      to: req.query.to,
+      compare: req.query.compare,
+      compareFrom: req.query.compareFrom,
+      compareTo: req.query.compareTo,
+      bd: req.query.bd,
+      refresh: req.query.refresh
+    });
+    res.status(200).json({ status: 'success', data });
+  } catch (err) {
+    res.status(err.status || 400).json({ status: 'fail', message: err.message });
   }
+};
 
-  // Active seller goals (separate due to $lookup)
-  if (activeSellerGoals.length > 0) {
-    const facetStages = {};
-    for (let i = 0; i < activeSellerGoals.length; i++) {
-      const g = activeSellerGoals[i];
-      const userId = g.assigned_to?._id || g.assigned_to;
-      const gStart = g.start_date || new Date(0);
-      const gEnd = g.end_date ? new Date(Math.min(new Date(g.end_date).getTime(), now.getTime())) : now;
-      facetStages[`g${i}`] = [
-        { $match: { activity_type: 'status_change', description: { $regex: /→ Active Seller$/ }, created_at: { $gte: gStart, $lte: gEnd } } },
-        { $lookup: { from: 'leads', localField: 'lead_id', foreignField: '_id', as: 'lead' } },
-        { $unwind: '$lead' },
-        { $match: { 'lead.assigned_user': userId } },
-        { $count: 'total' }
-      ];
+exports.rebuildAnalyticsSnapshots = async (req, res) => {
+  try {
+    if (req.user?.role !== 'super_admin') {
+      return res.status(403).json({ status: 'fail', message: 'Super admin only' });
     }
-    const data = (await Activity.aggregate([{ $facet: facetStages }]))[0] || {};
-    for (let i = 0; i < activeSellerGoals.length; i++) {
-      result.set(activeSellerGoals[i]._id.toString(), data[`g${i}`]?.[0]?.total || 0);
-    }
+    const periods = await analyticsService.refreshAllSnapshots();
+    res.status(200).json({ status: 'success', data: { refreshed: periods } });
+  } catch (err) {
+    res.status(500).json({ status: 'fail', message: err.message });
   }
+};
 
-  for (const goal of otherGoals) {
-    result.set(goal._id.toString(), goal.current_value || 0);
-  }
-
-  return goals.map(goal => {
-    const currentValue = result.get(goal._id.toString()) || 0;
-    const progress = goal.target_value > 0 ? Math.min(Math.round((currentValue / goal.target_value) * 100), 100) : 0;
-    return { ...goal, currentValue, progress, remaining: Math.max(goal.target_value - currentValue, 0) };
-  });
-}
-
-// GET /dashboard/bd-tiers — BD tier scores for all users
 exports.getBDTiers = async (req, res) => {
   try {
     const { period = 'month' } = req.query;

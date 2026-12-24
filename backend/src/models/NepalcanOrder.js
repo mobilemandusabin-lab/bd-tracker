@@ -266,6 +266,7 @@ nepalcanOrderSchema.index({ orderStatus: 1, ncmPortalSyncedAt: 1 });
 nepalcanOrderSchema.index({ vendor_lead_id: 1 });
 nepalcanOrderSchema.index({ createdAt: -1 });
 nepalcanOrderSchema.index({ deliveredAt: -1 });
+nepalcanOrderSchema.index({ orderStatus: 1, deliveredAt: 1 });
 nepalcanOrderSchema.index({ returnedAt: -1 });
 nepalcanOrderSchema.index({ vendor: 1 });
 nepalcanOrderSchema.index({ customer: 1 });

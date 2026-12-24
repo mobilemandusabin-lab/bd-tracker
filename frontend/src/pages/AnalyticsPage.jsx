@@ -5,13 +5,15 @@ import {
   BarChart3, TrendingUp, TrendingDown, Users, Target, DollarSign,
   Clock, Activity as ActivityIcon, Flame, ArrowUpRight, ArrowDownRight,
   Filter, Zap, AlertTriangle, Store, Trophy, PieChart, Camera, ShoppingBag,
-  User, CheckCircle2, Calendar, ChevronDown, Search, X, ListChecks
+  User, CheckCircle2, Calendar, ChevronDown, Search, X, ListChecks,
+  RefreshCw, Lightbulb
 } from 'lucide-react';
 import { API_URL } from '../config/api';
 import { formatNepaliDate, formatNepaliMonthYear, bsLabelForInput, NEPALI_WEEKDAYS } from '../utils/nepaliDate';
 import {
   AreaChart, Area, BarChart, Bar, XAxis, YAxis, CartesianGrid,
-  Tooltip, ResponsiveContainer, Cell, PieChart as RechartsPie, Pie
+  Tooltip, ResponsiveContainer, Cell, PieChart as RechartsPie, Pie,
+  ComposedChart, Line
 } from 'recharts';
 
 // Lazy-loaded tab components
@@ -22,18 +24,36 @@ const VendorSnapshotsPage = lazy(() => import('./VendorSnapshotsPage'));
 const ListingSnapshotsPage = lazy(() => import('./ListingSnapshotsPage'));
 
 const ALL_TABS = [
-  { key: 'overview', label: 'Overview', icon: BarChart3 },
-  { key: 'my-analytics', label: 'My Analytics', icon: User },
+  { key: 'overview', label: 'Overview', icon: BarChart3, permission: 'analytics.view' },
+  { key: 'my-analytics', label: 'My Analytics', icon: User, permission: 'analytics.view' },
   { key: 'team-analytics', label: 'Team Analytics', icon: Users, superAdminOnly: true },
-  { key: 'leaderboard', label: 'BD Leaderboard', icon: Trophy },
-  { key: 'daily', label: 'Daily Report', icon: PieChart },
-  { key: 'nepalcan', label: 'Nepalcan', icon: ShoppingBag },
-  { key: 'vendors', label: 'Vendor Snapshots', icon: Camera },
-  { key: 'listing', label: 'Listing Snapshots', icon: ListChecks },
+  { key: 'leaderboard', label: 'BD Leaderboard', icon: Trophy, permission: 'analytics.leaderboard' },
+  { key: 'daily', label: 'Daily Report', icon: PieChart, permission: 'dashboard.daily-report' },
+  { key: 'nepalcan', label: 'Nepalcan', icon: ShoppingBag, permission: 'nepalcan.view' },
+  { key: 'vendors', label: 'Vendor Snapshots', icon: Camera, permission: 'vendors.snapshots' },
+  { key: 'listing', label: 'Listing Snapshots', icon: ListChecks, permission: 'listing.snapshots' },
 ];
 
 const DAYS = NEPALI_WEEKDAYS;
 const SCORE_LABELS = ['0-20', '21-40', '41-60', '61-80', '81-100'];
+
+// Stale-while-revalidate cache so returning to Analytics renders the last
+// payload immediately while a fresh request runs in the background.
+const ANALYTICS_CACHE_TTL_MS = 2 * 60 * 1000;
+const analyticsCache = new Map();
+const readAnalyticsCache = (key) => {
+  const entry = analyticsCache.get(key);
+  if (!entry) return null;
+  if (Date.now() - entry.at > ANALYTICS_CACHE_TTL_MS) {
+    analyticsCache.delete(key);
+    return null;
+  }
+  return entry.data;
+};
+const writeAnalyticsCache = (key, data) => {
+  if (analyticsCache.size >= 50) analyticsCache.delete(analyticsCache.keys().next().value);
+  analyticsCache.set(key, { at: Date.now(), data });
+};
 
 const CustomTooltip = ({ active, payload, label }) => {
   if (!active || !payload?.length) return null;
@@ -88,28 +108,120 @@ const TabLoading = () => (
   </div>
 );
 
+const ChartsLoading = () => (
+  <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+    {[0, 1, 2, 3].map((i) => (
+      <div key={i} className="bg-white rounded-2xl border border-slate-100 shadow-sm overflow-hidden">
+        <div className="px-5 py-4 border-b border-slate-50">
+          <div className="h-3 w-32 bg-slate-100 rounded animate-pulse" />
+        </div>
+        <div className="p-5">
+          <div className="h-[220px] rounded-xl bg-slate-50 animate-pulse flex items-center justify-center">
+            <span className="text-[10px] font-bold text-slate-300 uppercase tracking-widest">Loading chart data...</span>
+          </div>
+        </div>
+      </div>
+    ))}
+  </div>
+);
+
+const OVERVIEW_CACHE_KEY = 'overview:all';
+const OVERVIEW_SUMMARY_CACHE_KEY = 'overview-summary:all';
+const INSIGHT_STYLES = {
+  positive: { icon: CheckCircle2, className: 'text-emerald-600 bg-emerald-50 border-emerald-100' },
+  warning: { icon: AlertTriangle, className: 'text-red-600 bg-red-50 border-red-100' },
+  info: { icon: TrendingUp, className: 'text-blue-600 bg-blue-50 border-blue-100' },
+  neutral: { icon: ActivityIcon, className: 'text-slate-600 bg-slate-50 border-slate-100' }
+};
+
 const OverviewTab = () => {
-  const [data, setData] = useState(null);
-  const [loading, setLoading] = useState(true);
+  const [data, setData] = useState(() => readAnalyticsCache(OVERVIEW_CACHE_KEY));
+  const [summaryData, setSummaryData] = useState(() => readAnalyticsCache(OVERVIEW_SUMMARY_CACHE_KEY));
+  const [loading, setLoading] = useState(() => !readAnalyticsCache(OVERVIEW_CACHE_KEY) && !readAnalyticsCache(OVERVIEW_SUMMARY_CACHE_KEY));
+  const [refreshing, setRefreshing] = useState(false);
   const token = useSelector((state) => state.auth.token);
   const user = useSelector((state) => state.auth.user);
 
   useEffect(() => {
-    const fetchAnalytics = async () => {
+    let cancelled = false;
+    const cachedFull = readAnalyticsCache(OVERVIEW_CACHE_KEY);
+    const cachedSummary = readAnalyticsCache(OVERVIEW_SUMMARY_CACHE_KEY);
+    if (cachedFull) {
+      setData(cachedFull);
+      setLoading(false);
+    } else if (cachedSummary) {
+      setSummaryData(cachedSummary);
+      setLoading(false);
+    } else {
       setLoading(true);
+    }
+
+    const fetchAll = async () => {
+      // Step 1: lightweight summary so cards render immediately on a cold cache.
+      if (!cachedFull) {
+        try {
+          const res = await axios.get(`${API_URL}/dashboard/analytics/summary?period=all`, {
+            headers: { Authorization: `Bearer ${token}` }
+          });
+          if (!cancelled) {
+            writeAnalyticsCache(OVERVIEW_SUMMARY_CACHE_KEY, res.data.data);
+            setSummaryData(res.data.data);
+            setLoading(false);
+          }
+        } catch (err) {
+          console.error('Error fetching analytics summary:', err);
+        }
+      }
+      // Step 2: full analytics payload (served from precomputed snapshot).
       try {
         const res = await axios.get(`${API_URL}/dashboard/analytics?period=all`, {
           headers: { Authorization: `Bearer ${token}` }
         });
+        if (cancelled) return;
+        writeAnalyticsCache(OVERVIEW_CACHE_KEY, res.data.data);
+        writeAnalyticsCache(OVERVIEW_SUMMARY_CACHE_KEY, {
+          summary: res.data.data.summary,
+          kpis: res.data.data.kpis,
+          insights: res.data.data.insights,
+          dataCoverage: res.data.data.dataCoverage,
+          generatedAt: res.data.data.generatedAt,
+          partial: false
+        });
         setData(res.data.data);
+        setSummaryData(null);
       } catch (err) {
         console.error('Error fetching analytics:', err);
       } finally {
-        setLoading(false);
+        if (!cancelled) setLoading(false);
       }
     };
-    fetchAnalytics();
+    fetchAll();
+    return () => { cancelled = true; };
   }, [token]);
+
+  const handleRefresh = async () => {
+    setRefreshing(true);
+    try {
+      const res = await axios.get(`${API_URL}/dashboard/analytics?period=all&refresh=1`, {
+        headers: { Authorization: `Bearer ${token}` }
+      });
+      writeAnalyticsCache(OVERVIEW_CACHE_KEY, res.data.data);
+      writeAnalyticsCache(OVERVIEW_SUMMARY_CACHE_KEY, {
+        summary: res.data.data.summary,
+        kpis: res.data.data.kpis,
+        insights: res.data.data.insights,
+        dataCoverage: res.data.data.dataCoverage,
+        generatedAt: res.data.data.generatedAt,
+        partial: false
+      });
+      setData(res.data.data);
+      setSummaryData(null);
+    } catch (err) {
+      console.error('Error refreshing analytics:', err);
+    } finally {
+      setRefreshing(false);
+    }
+  };
 
   const funnelOrder = ['New', 'Contacted', 'Interested', 'Meeting Scheduled', 'Negotiation', 'Document Pending', 'Verification', 'Onboarding', 'Activated', 'Active Seller'];
 
@@ -178,17 +290,38 @@ const OverviewTab = () => {
   }, [data]);
 
   if (loading) return <TabLoading />;
-  if (!data) return (
+  if (!data && !summaryData) return (
     <div className="bg-white rounded-2xl border border-slate-100 p-12 text-center">
       <AlertTriangle size={40} className="text-slate-200 mx-auto mb-3" />
       <p className="text-sm font-bold text-slate-400">Failed to load analytics data</p>
     </div>
   );
 
-  const { summary } = data;
+  const summary = data?.summary || summaryData?.summary;
+  const kpis = data?.kpis || summaryData?.kpis || {};
+  const insights = data?.insights || summaryData?.insights || [];
+  const coverage = data?.dataCoverage || summaryData?.dataCoverage;
+  const generatedAt = data?.generatedAt || summaryData?.generatedAt;
 
   return (
     <div className="space-y-6">
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <div className="flex flex-wrap items-center gap-2 text-[10px] font-bold text-slate-400 uppercase tracking-widest">
+          <ActivityIcon size={12} className="text-red-500" />
+          {generatedAt ? `Snapshot updated ${new Date(generatedAt).toLocaleString()}` : 'Loading analytics'}
+          {data?.cached && <span className="text-emerald-600">· cached</span>}
+          {data?.stale && <span className="text-amber-600">· refreshing in background</span>}
+        </div>
+        <button
+          onClick={handleRefresh}
+          disabled={refreshing}
+          className="flex items-center gap-1.5 px-3 py-1.5 text-[10px] font-bold uppercase tracking-wider rounded-lg border border-slate-200 text-slate-500 hover:border-red-300 hover:text-red-600 disabled:opacity-50"
+        >
+          <RefreshCw size={12} className={refreshing ? 'animate-spin' : ''} />
+          {refreshing ? 'Refreshing…' : 'Refresh'}
+        </button>
+      </div>
+
       <div className="grid grid-cols-2 lg:grid-cols-4 gap-3">
         <MetricCard icon={Users} label="Total Leads" value={summary.totalLeads} color="bg-blue-600" />
         <MetricCard icon={Store} label="Total Vendors" value={summary.totalVendors || 0} subValue={`${summary.activeVendors || 0} active sellers`} color="bg-red-600" />
@@ -197,10 +330,168 @@ const OverviewTab = () => {
       </div>
       <div className="grid grid-cols-2 lg:grid-cols-4 gap-3">
         <MetricCard icon={AlertTriangle} label="Lost" value={summary.totalLost} color="bg-red-600" />
-        <MetricCard icon={DollarSign} label="Revenue" value={`Rs. ${summary.totalRevenue.toLocaleString()}`} subValue={`${summary.totalOrders || 0} delivered orders`} color="bg-amber-600" />
+        <MetricCard icon={DollarSign} label="Revenue" value={`Rs. ${(summary.totalRevenue || 0).toLocaleString()}`} subValue={`${summary.totalOrders || 0} delivered orders`} color="bg-amber-600" />
         <MetricCard icon={Clock} label="Avg Conv. Time" value={`${summary.avgConversionDays}d`} color="bg-indigo-600" />
         <MetricCard icon={Flame} label="Active Rate" value={summary.totalVendors > 0 ? `${((summary.activeVendors / summary.totalVendors) * 100).toFixed(0)}%` : '0%'} color="bg-orange-600" />
       </div>
+
+      {Object.keys(kpis).length > 0 && (
+        <div className="grid grid-cols-2 lg:grid-cols-4 gap-3">
+          {[
+            { label: 'Avg Order Value', value: `Rs. ${(kpis.avgOrderValue || 0).toLocaleString()}` },
+            { label: 'Revenue / Conversion', value: `Rs. ${(kpis.revenuePerConversion || 0).toLocaleString()}` },
+            { label: 'Revenue / Lead', value: `Rs. ${(kpis.revenuePerLead || 0).toLocaleString()}` },
+            { label: 'Repeat Customer Rate', value: `${kpis.repeatCustomerRate ?? 0}%` },
+            { label: 'Active Seller Rate', value: `${kpis.activeSellerRate ?? 0}%` },
+            { label: 'Lead Growth (MoM)', value: kpis.leadGrowthPct == null ? '—' : `${kpis.leadGrowthPct > 0 ? '+' : ''}${kpis.leadGrowthPct}%` },
+            { label: 'Revenue Growth (MoM)', value: kpis.revenueGrowthPct == null ? '—' : `${kpis.revenueGrowthPct > 0 ? '+' : ''}${kpis.revenueGrowthPct}%` },
+            { label: 'Sync Success Rate', value: `${kpis.syncSuccessRate ?? 0}%` }
+          ].map((item) => (
+            <div key={item.label} className="bg-white p-4 rounded-2xl border border-slate-100 shadow-sm">
+              <p className="text-[10px] font-bold text-slate-400 uppercase tracking-widest">{item.label}</p>
+              <p className="text-lg font-extrabold text-slate-900 mt-1">{item.value}</p>
+            </div>
+          ))}
+        </div>
+      )}
+
+      {insights.length > 0 && (
+        <SectionCard title="Data Analyst Insights" icon={Lightbulb}>
+          <div className="grid grid-cols-1 lg:grid-cols-2 gap-3">
+            {insights.map((insight, idx) => {
+              const style = INSIGHT_STYLES[insight.type] || INSIGHT_STYLES.neutral;
+              const Icon = style.icon;
+              return (
+                <div key={idx} className={`flex items-start gap-3 p-3 rounded-xl border ${style.className}`}>
+                  <Icon size={16} className="mt-0.5 shrink-0" />
+                  <div className="flex-1 min-w-0">
+                    <div className="flex items-center justify-between gap-2">
+                      <p className="text-xs font-extrabold">{insight.title}</p>
+                      {insight.metric && <span className="text-xs font-extrabold shrink-0">{insight.metric}</span>}
+                    </div>
+                    <p className="text-[11px] text-slate-600 mt-0.5 leading-relaxed">{insight.description}</p>
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+          {coverage && (
+            <p className="text-[10px] text-slate-400 mt-4">
+              Data coverage: {(coverage.leads ?? 0).toLocaleString()} leads · {(coverage.vendors ?? 0).toLocaleString()} vendors · {(coverage.deliveredOrders ?? 0).toLocaleString()} delivered orders · {(coverage.activities ?? 0).toLocaleString()} activities · {(coverage.activeUsers ?? 0).toLocaleString()} active users
+            </p>
+          )}
+        </SectionCard>
+      )}
+
+      {data ? (
+        <>
+      {data.salesComparison?.metrics?.length > 0 && (
+        <SectionCard
+          title={`Sales Comparison — ${data.salesComparison.currentMonth ? formatNepaliMonthYear(data.salesComparison.currentMonth.year, data.salesComparison.currentMonth.month) : 'This Month'} vs ${data.salesComparison.previousMonth ? formatNepaliMonthYear(data.salesComparison.previousMonth.year, data.salesComparison.previousMonth.month) : 'Last Month'}`}
+          icon={TrendingUp}
+        >
+          <div className="grid grid-cols-2 lg:grid-cols-3 gap-3">
+            {data.salesComparison.metrics.map((m) => {
+              const formatVal = (v) => m.format === 'currency'
+                ? `Rs. ${Math.round(v || 0).toLocaleString()}`
+                : m.format === 'percent' ? `${v ?? 0}%` : (v ?? 0).toLocaleString();
+              const up = (m.changePct ?? 0) >= 0;
+              return (
+                <div key={m.key} className="p-3 rounded-xl bg-slate-50 border border-slate-100">
+                  <p className="text-[10px] font-bold text-slate-400 uppercase tracking-widest">{m.label}</p>
+                  <div className="flex items-end justify-between gap-2 mt-1">
+                    <p className="text-lg font-extrabold text-slate-900">{formatVal(m.current)}</p>
+                    {m.changePct != null && (
+                      <span className={`flex items-center gap-1 text-[11px] font-extrabold ${up ? 'text-emerald-600' : 'text-red-600'}`}>
+                        {up ? <ArrowUpRight size={13} /> : <ArrowDownRight size={13} />}
+                        {up ? '+' : ''}{m.changePct}%
+                      </span>
+                    )}
+                  </div>
+                  <p className="text-[10px] text-slate-400 mt-1">Previous: <span className="font-bold text-slate-500">{formatVal(m.previous)}</span></p>
+                </div>
+              );
+            })}
+          </div>
+          <p className="text-[10px] text-slate-400 mt-3">Compares the latest calendar month with the previous calendar month for each sales metric.</p>
+        </SectionCard>
+      )}
+
+      {data.salesComparison?.months?.length > 0 && (
+        <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+          <SectionCard title="Revenue vs Orders Trend" icon={DollarSign}>
+            <p className="text-[10px] text-slate-400 mb-3">Bars = delivered revenue (left axis) · line = delivered orders (right axis)</p>
+            <div className="h-[280px]">
+              <ResponsiveContainer width="100%" height="100%">
+                <ComposedChart data={data.salesComparison.months.map(m => ({
+                  name: formatNepaliMonthYear(m.year, m.month),
+                  revenue: m.revenue,
+                  orders: m.orders,
+                  aov: m.avgOrderValue
+                }))}>
+                  <CartesianGrid strokeDasharray="3 3" stroke="#f1f5f9" />
+                  <XAxis dataKey="name" tick={{ fontSize: 11, fontWeight: 600 }} axisLine={false} tickLine={false} />
+                  <YAxis yAxisId="rev" tick={{ fontSize: 11 }} axisLine={false} tickLine={false} tickFormatter={v => `${(v / 1000).toFixed(0)}K`} />
+                  <YAxis yAxisId="ord" orientation="right" tick={{ fontSize: 11 }} axisLine={false} tickLine={false} allowDecimals={false} />
+                  <Tooltip content={<CustomTooltip />} />
+                  <Bar yAxisId="rev" dataKey="revenue" name="Revenue (Rs.)" fill="#DC2626" radius={[4, 4, 0, 0]} barSize={22} />
+                  <Line yAxisId="ord" type="monotone" dataKey="orders" name="Orders" stroke="#2563EB" strokeWidth={2.5} dot={{ fill: '#2563EB', r: 3 }} />
+                </ComposedChart>
+              </ResponsiveContainer>
+            </div>
+          </SectionCard>
+
+          <SectionCard title="Revenue by Category" icon={ShoppingBag}>
+            <p className="text-[10px] text-slate-400 mb-3">Delivered revenue compared across lead categories</p>
+            {data.salesComparison.byCategory?.some(c => c.revenue > 0) ? (
+              <div className="h-[280px]">
+                <ResponsiveContainer width="100%" height="100%">
+                  <BarChart data={data.salesComparison.byCategory.filter(c => c.revenue > 0).slice(0, 8)} layout="vertical" barSize={18}>
+                    <CartesianGrid strokeDasharray="3 3" horizontal={false} stroke="#f1f5f9" />
+                    <XAxis type="number" tick={{ fontSize: 11 }} axisLine={false} tickLine={false} tickFormatter={v => `${(v / 1000).toFixed(0)}K`} />
+                    <YAxis type="category" dataKey="name" tick={{ fontSize: 11, fontWeight: 600 }} axisLine={false} tickLine={false} width={100} />
+                    <Tooltip content={<CustomTooltip />} />
+                    <Bar dataKey="revenue" name="Revenue (Rs.)" fill="#F59E0B" radius={[0, 4, 4, 0]} />
+                  </BarChart>
+                </ResponsiveContainer>
+              </div>
+            ) : <p className="text-xs text-slate-400 text-center py-10">No category revenue yet</p>}
+          </SectionCard>
+        </div>
+      )}
+
+      {data.salesComparison?.byCategory?.length > 0 && (
+        <SectionCard title="Category Sales Comparison" icon={BarChart3}>
+          <div className="overflow-x-auto">
+            <table className="w-full text-sm">
+              <thead>
+                <tr className="bg-slate-50">
+                  <th className="px-3 py-2 text-left text-[10px] font-bold text-slate-400 uppercase">Category</th>
+                  <th className="px-3 py-2 text-center text-[10px] font-bold text-slate-400 uppercase">Leads</th>
+                  <th className="px-3 py-2 text-center text-[10px] font-bold text-slate-400 uppercase">Converted</th>
+                  <th className="px-3 py-2 text-center text-[10px] font-bold text-slate-400 uppercase">Conv Rate</th>
+                  <th className="px-3 py-2 text-center text-[10px] font-bold text-slate-400 uppercase">Orders</th>
+                  <th className="px-3 py-2 text-center text-[10px] font-bold text-slate-400 uppercase">Revenue</th>
+                  <th className="px-3 py-2 text-center text-[10px] font-bold text-slate-400 uppercase">Avg Order</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-slate-50">
+                {data.salesComparison.byCategory.map((c) => (
+                  <tr key={c.name} className="hover:bg-slate-50">
+                    <td className="px-3 py-2 font-bold text-slate-900">{c.name}</td>
+                    <td className="px-3 py-2 text-center font-bold text-slate-600">{c.leads}</td>
+                    <td className="px-3 py-2 text-center font-bold text-emerald-600">{c.converted}</td>
+                    <td className="px-3 py-2 text-center font-bold text-slate-900">{c.conversionRate}%</td>
+                    <td className="px-3 py-2 text-center font-bold text-slate-600">{c.orders}</td>
+                    <td className="px-3 py-2 text-center font-bold text-emerald-700">Rs. {Math.round(c.revenue || 0).toLocaleString()}</td>
+                    <td className="px-3 py-2 text-center font-bold text-slate-600">Rs. {c.orders > 0 ? Math.round(c.revenue / c.orders).toLocaleString() : 0}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        </SectionCard>
+      )}
 
       {funnelData.length > 0 && (
         <SectionCard title="Lead Funnel" icon={Filter}>
@@ -745,6 +1036,10 @@ const OverviewTab = () => {
           </div>
         </SectionCard>
       )}
+        </>
+      ) : (
+        <ChartsLoading />
+      )}
     </div>
   );
 };
@@ -760,20 +1055,31 @@ const MyAnalyticsTab = () => {
   const user = useSelector((state) => state.auth.user);
 
   useEffect(() => {
-    const fetchMyAnalytics = async () => {
+    let cancelled = false;
+    const cacheKey = `my:${period}`;
+    const cached = readAnalyticsCache(cacheKey);
+    if (cached) {
+      setData(cached);
+      setLoading(false);
+    } else {
       setLoading(true);
+    }
+    const fetchMyAnalytics = async () => {
       try {
         const res = await axios.get(`${API_URL}/dashboard/my-analytics?period=${period}`, {
           headers: { Authorization: `Bearer ${token}` }
         });
+        if (cancelled) return;
+        writeAnalyticsCache(cacheKey, res.data.data);
         setData(res.data.data);
       } catch (err) {
         console.error('Error fetching my analytics:', err);
       } finally {
-        setLoading(false);
+        if (!cancelled) setLoading(false);
       }
     };
     fetchMyAnalytics();
+    return () => { cancelled = true; };
   }, [token, period]);
 
   const funnelOrder = ['New', 'Contacted', 'Interested', 'Meeting Scheduled', 'Negotiation', 'Document Pending', 'Verification', 'Onboarding', 'Activated', 'Active Seller'];
@@ -1436,10 +1742,14 @@ const TeamAnalyticsTab = () => {
 const AnalyticsPage = () => {
   const { user } = useSelector((state) => state.auth);
 
-  const tabs = useMemo(() =>
-    ALL_TABS.filter(t => !t.superAdminOnly || user?.role === 'super_admin'),
-    [user?.role]
-  );
+  const tabs = useMemo(() => {
+    const perms = user?.permissions || [];
+    return ALL_TABS.filter(t => {
+      if (t.superAdminOnly && user?.role !== 'super_admin') return false;
+      if (t.permission && user?.role !== 'super_admin' && !perms.includes(t.permission)) return false;
+      return true;
+    });
+  }, [user?.role, user?.permissions]);
 
   const [activeTab, setActiveTab] = useState(() => {
     const hash = window.location.hash.replace('#', '');
