@@ -24,7 +24,6 @@ const cache = new Map();
 const YMD_RE = /^\d{4}-\d{2}-\d{2}$/;
 const DAY_MS = 24 * 60 * 60 * 1000;
 const BULK_SUM = { $ifNull: ['$bulk_count', 1] };
-const ACTIVE_STATUSES = ['Activated', 'Active Seller'];
 const OPS_EVENT_KEYS = {
   listing_created: 'listingsCreated',
   spec_added: 'specsAdded',
@@ -103,6 +102,40 @@ const resolveRange = (from, to) => {
   };
 };
 
+const isFullCalendarMonth = (from, to) => {
+  if (!from.endsWith('-01') || from.slice(0, 7) !== to.slice(0, 7)) return false;
+  const d = ymdToUtc(to);
+  const lastDay = new Date(Date.UTC(d.getUTCFullYear(), d.getUTCMonth() + 1, 0)).getUTCDate();
+  return d.getUTCDate() === lastDay;
+};
+
+const shiftBackMonthSameLength = (range) => {
+  // Full calendar months compare to the full previous calendar month (which
+  // may have a different number of days; unmatched days surface as null).
+  if (isFullCalendarMonth(range.from, range.to)) {
+    const prevFrom = shiftMonth(range.from, -1);
+    const prevTo = addDays(range.from, -1);
+    return resolveRange(prevFrom, prevTo);
+  }
+  // Arbitrary ranges stay the exact same length and end one month earlier.
+  const to = shiftMonth(range.to, -1);
+  const from = addDays(to, -(range.days - 1));
+  return resolveRange(from, to);
+};
+
+const shiftBackYearSameLength = (range) => {
+  const fromD = ymdToUtc(range.from);
+  const toD = ymdToUtc(range.to);
+  const fullYear = range.from.endsWith('-01-01') && range.to.endsWith('-12-31')
+    && fromD.getUTCFullYear() === toD.getUTCFullYear();
+  if (fullYear) {
+    return resolveRange(shiftYear(range.from, -1), shiftYear(range.to, -1));
+  }
+  const end = shiftYear(range.to, -1);
+  const start = addDays(end, -(range.days - 1));
+  return resolveRange(start, end);
+};
+
 const resolveBaseline = (range, compare, compareFrom, compareTo) => {
   const mode = compare || 'prev_period';
   if (mode === 'custom') {
@@ -120,16 +153,10 @@ const resolveBaseline = (range, compare, compareFrom, compareTo) => {
     return { ...custom, mode };
   }
   if (mode === 'prev_month') {
-    return {
-      ...resolveRange(shiftMonth(range.from, -1), shiftMonth(range.to, -1)),
-      mode
-    };
+    return { ...shiftBackMonthSameLength(range), mode };
   }
   if (mode === 'prev_year') {
-    return {
-      ...resolveRange(shiftYear(range.from, -1), shiftYear(range.to, -1)),
-      mode
-    };
+    return { ...shiftBackYearSameLength(range), mode };
   }
   if (mode === 'prev_period') {
     const to = addDays(range.from, -1);
@@ -175,8 +202,8 @@ const fetchSales = async (range, bdId = null) => {
 
   const [placed, delivered, returned, attributed] = await Promise.all([
     NepalcanOrder.aggregate([
-      ...scopeStages,
       { $match: { createdAt: { $gte: startDate, $lte: endDate } } },
+      ...scopeStages,
       {
         $facet: {
           totals: [
@@ -212,8 +239,8 @@ const fetchSales = async (range, bdId = null) => {
       }
     ]),
     NepalcanOrder.aggregate([
-      ...scopeStages,
       { $match: { orderStatus: 'Delivered', deliveredAt: { $gte: startDate, $lte: endDate } } },
+      ...scopeStages,
       {
         $facet: {
           totals: [
@@ -243,8 +270,8 @@ const fetchSales = async (range, bdId = null) => {
       }
     ]),
     NepalcanOrder.aggregate([
-      ...scopeStages,
       { $match: { orderStatus: 'Returned', returnedAt: { $gte: startDate, $lte: endDate } } },
+      ...scopeStages,
       {
         $facet: {
           totals: [{ $group: { _id: null, returnedOrders: { $sum: 1 } } }],
@@ -370,9 +397,10 @@ const fetchBd = async (range, bdId) => {
     ]),
     Lead.aggregate([
       {
+        // Count conversion events by when they happened, regardless of the
+        // lead's current status (a converted lead may have changed status since).
         $match: {
           converted_at: { $gte: startDate, $lte: endDate },
-          lead_status: { $in: ACTIVE_STATUSES },
           ...userMatch
         }
       },
@@ -392,7 +420,16 @@ const fetchBd = async (range, bdId) => {
       }
     ]),
     Lead.aggregate([
-      { $match: { lead_status: 'Lost', drop_date: { $gte: startDate, $lte: endDate }, ...userMatch } },
+      {
+        $match: {
+          lead_status: { $in: ['Lost', 'Proposal Dropped'] },
+          ...userMatch,
+          $or: [
+            { drop_date: { $gte: startDate, $lte: endDate } },
+            { drop_date: null, updated_at: { $gte: startDate, $lte: endDate } }
+          ]
+        }
+      },
       {
         $facet: {
           totals: [{ $group: { _id: null, lost: { $sum: 1 } } }],
@@ -400,7 +437,13 @@ const fetchBd = async (range, bdId) => {
           daily: [
             {
               $group: {
-                _id: { $dateToString: { format: '%Y-%m-%d', date: '$drop_date', timezone: NPT } },
+                _id: {
+                  $dateToString: {
+                    format: '%Y-%m-%d',
+                    date: { $ifNull: ['$drop_date', '$updated_at'] },
+                    timezone: NPT
+                  }
+                },
                 lost: { $sum: 1 }
               }
             }
@@ -494,88 +537,72 @@ const fetchOperations = async (range, bdId) => {
   const { startDate, endDate, from, to } = range;
   const cutoff = daysAgo(EXTENSION_RAW_DAYS);
   const rawStartDate = startDate > cutoff ? startDate : cutoff;
+  // Rollups cover stored UTC day keys before the raw-retention cutoff.
+  const cutoffDay = cutoff.toISOString().slice(0, 10);
   const lastRollupDay = new Date(cutoff);
   lastRollupDay.setUTCDate(lastRollupDay.getUTCDate() - 1);
-  // Rollups only cover UTC days before the raw-retention cutoff.
+  const lastRollupDayStr = lastRollupDay.toISOString().slice(0, 10);
   const statsStart = from;
-  const statsEnd = toNptYmd(new Date(Math.min(endDate.getTime(), lastRollupDay.getTime())));
+  const statsEnd = to < cutoffDay ? to : lastRollupDayStr;
   const useRollup = statsStart <= statsEnd;
   const userFilter = bdId ? { user_id: bdId } : {};
+  const rawRangeValid = rawStartDate <= endDate;
 
-  const [rawByType, rawDaily, rawUsers, rollupRows] = await Promise.all([
-    ExtensionEvent.aggregate([
-      { $match: { created_at: { $gte: rawStartDate, $lte: endDate }, ...userFilter } },
-      { $group: { _id: '$event_type', count: { $sum: BULK_SUM } } }
-    ]),
-    ExtensionEvent.aggregate([
-      { $match: { created_at: { $gte: rawStartDate, $lte: endDate }, ...userFilter } },
-      {
-        $group: {
-          _id: {
-            date: { $dateToString: { format: '%Y-%m-%d', date: '$created_at', timezone: NPT } },
-            event_type: '$event_type'
-          },
-          count: { $sum: BULK_SUM },
-          users: { $addToSet: '$user_id' }
+  // One raw scan (date + type + users) is enough to derive totals, active
+  // members and the daily series; avoids scanning the retention window 3x.
+  const [rawDaily, rollupRows] = await Promise.all([
+    rawRangeValid
+      ? ExtensionEvent.aggregate([
+        { $match: { created_at: { $gte: rawStartDate, $lte: endDate }, ...userFilter } },
+        {
+          $group: {
+            _id: {
+              date: { $dateToString: { format: '%Y-%m-%d', date: '$created_at', timezone: NPT } },
+              event_type: '$event_type'
+            },
+            count: { $sum: BULK_SUM },
+            users: { $addToSet: '$user_id' }
+          }
         }
-      }
-    ]),
-    ExtensionEvent.aggregate([
-      { $match: { created_at: { $gte: rawStartDate, $lte: endDate }, ...userFilter } },
-      { $group: { _id: '$user_id' } }
-    ]),
+      ])
+      : Promise.resolve([]),
     useRollup
       ? ExtensionDailyStat.find({ date: { $gte: statsStart, $lte: statsEnd }, ...userFilter }).lean()
       : Promise.resolve([])
   ]);
 
   const metrics = emptyOpsMetrics();
-  const activeUserIds = new Set(rawUsers.map(u => String(u._id)));
-
-  const addType = (type, count) => {
-    if (!type || !count) return;
-    metrics.events += count;
-    const key = OPS_EVENT_KEYS[type];
-    if (key) metrics[key] += count;
-  };
-  for (const row of rawByType) addType(row._id, row.count || 0);
-  for (const row of rollupRows) {
-    addType(row.event_type, row.count || 0);
-    if (row.user_id) activeUserIds.add(String(row.user_id));
-  }
-  metrics.activeMembers = activeUserIds.size;
-
+  const activeUserIds = new Set();
   const daily = new Map();
   const ensure = (date) => {
     if (!daily.has(date)) daily.set(date, { ...emptyOpsMetrics(), users: new Set() });
     return daily.get(date);
   };
-  for (const row of rawDaily) {
-    const item = ensure(row._id.date);
-    const count = row.count || 0;
+  const addRow = (date, type, count, users) => {
+    if (!type || !count) return;
+    metrics.events += count;
+    const key = OPS_EVENT_KEYS[type];
+    if (key) metrics[key] += count;
+    const item = ensure(date);
     item.events += count;
-    const key = OPS_EVENT_KEYS[row._id.event_type];
     if (key) item[key] += count;
-    for (const u of (row.users || [])) item.users.add(String(u));
+    for (const u of users) {
+      if (!u) continue;
+      const id = String(u);
+      activeUserIds.add(id);
+      item.users.add(id);
+    }
+  };
+  for (const row of rawDaily) {
+    addRow(row._id.date, row._id.event_type, row.count || 0, row.users || []);
   }
   for (const row of rollupRows) {
-    const item = ensure(row.date);
-    const count = row.count || 0;
-    item.events += count;
-    const key = OPS_EVENT_KEYS[row.event_type];
-    if (key) item[key] += count;
-    if (row.user_id) item.users.add(String(row.user_id));
+    addRow(row.date, row.event_type, row.count || 0, row.user_id ? [row.user_id] : []);
   }
+  metrics.activeMembers = activeUserIds.size;
   for (const item of daily.values()) item.activeMembers = item.users.size;
 
   return { metrics, daily };
-};
-
-const counters = new Map();
-const nextCounter = (counter, key) => {
-  const n = (counter.get(key) || 0) + 1;
-  counter.set(key, n);
-  return n;
 };
 
 const mergeDaily = (range, baseline, partsCurrent, partsBaseline) => {
@@ -593,7 +620,10 @@ const mergeDaily = (range, baseline, partsCurrent, partsBaseline) => {
   const bdKeys = Object.keys(emptyBdMetrics());
   const opsKeys = Object.keys(emptyOpsMetrics());
   return dates.map((date, index) => {
-    const baseDate = baseDates[index];
+    // Previous-month / previous-year baselines can be shorter than the current
+    // range (e.g. 31-day month vs 30/28-day month). Leave unmatched days as
+    // null so the UI shows "—" instead of a misleading zero.
+    const baseDate = baseDates[index] || null;
     return {
       index,
       date,
@@ -652,11 +682,18 @@ const buildBreakdown = async (range, baseline, salesCurrent, salesBaseline, bdCu
     .sort((a, b) => b.current.deliveredRevenue - a.current.deliveredRevenue || b.current.leadsCreated - a.current.leadsCreated);
 };
 
+const BD_OPTIONS_TTL_MS = 5 * 60 * 1000;
+let bdOptionsCache = null;
 const fetchBdOptions = async () => {
+  if (bdOptionsCache && Date.now() - bdOptionsCache.at < BD_OPTIONS_TTL_MS) return bdOptionsCache.data;
   const ids = await Lead.distinct('assigned_user', { assigned_user: { $ne: null } });
-  if (!ids.length) return [];
-  const users = await User.find({ _id: { $in: ids } }).select('name').sort({ name: 1 }).lean();
-  return users.map(u => ({ id: String(u._id), name: u.name || 'Unknown' }));
+  let data = [];
+  if (ids.length) {
+    const users = await User.find({ _id: { $in: ids } }).select('name').sort({ name: 1 }).lean();
+    data = users.map(u => ({ id: String(u._id), name: u.name || 'Unknown' }));
+  }
+  bdOptionsCache = { at: Date.now(), data };
+  return data;
 };
 
 const buildBdmAnalytics = async (params = {}) => {

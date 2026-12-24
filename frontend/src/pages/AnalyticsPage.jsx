@@ -125,8 +125,8 @@ const ChartsLoading = () => (
   </div>
 );
 
-const OVERVIEW_CACHE_KEY = 'overview:all';
-const OVERVIEW_SUMMARY_CACHE_KEY = 'overview-summary:all';
+const OVERVIEW_CACHE_SUFFIX = 'overview:all';
+const OVERVIEW_SUMMARY_CACHE_SUFFIX = 'overview-summary:all';
 const INSIGHT_STYLES = {
   positive: { icon: CheckCircle2, className: 'text-emerald-600 bg-emerald-50 border-emerald-100' },
   warning: { icon: AlertTriangle, className: 'text-red-600 bg-red-50 border-red-100' },
@@ -135,12 +135,17 @@ const INSIGHT_STYLES = {
 };
 
 const OverviewTab = () => {
+  const token = useSelector((state) => state.auth.token);
+  const user = useSelector((state) => state.auth.user);
+  // Scope the client cache by session so logging in as another user in the
+  // same tab never shows the previous user's cached analytics.
+  const sessionKey = token ? token.slice(-16) : 'anon';
+  const OVERVIEW_CACHE_KEY = `${OVERVIEW_CACHE_SUFFIX}:${sessionKey}`;
+  const OVERVIEW_SUMMARY_CACHE_KEY = `${OVERVIEW_SUMMARY_CACHE_SUFFIX}:${sessionKey}`;
   const [data, setData] = useState(() => readAnalyticsCache(OVERVIEW_CACHE_KEY));
   const [summaryData, setSummaryData] = useState(() => readAnalyticsCache(OVERVIEW_SUMMARY_CACHE_KEY));
   const [loading, setLoading] = useState(() => !readAnalyticsCache(OVERVIEW_CACHE_KEY) && !readAnalyticsCache(OVERVIEW_SUMMARY_CACHE_KEY));
   const [refreshing, setRefreshing] = useState(false);
-  const token = useSelector((state) => state.auth.token);
-  const user = useSelector((state) => state.auth.user);
 
   useEffect(() => {
     let cancelled = false;
@@ -1056,7 +1061,8 @@ const MyAnalyticsTab = () => {
 
   useEffect(() => {
     let cancelled = false;
-    const cacheKey = `my:${period}`;
+    const sessionKey = token ? token.slice(-16) : 'anon';
+    const cacheKey = `my:${sessionKey}:${period}`;
     const cached = readAnalyticsCache(cacheKey);
     if (cached) {
       setData(cached);

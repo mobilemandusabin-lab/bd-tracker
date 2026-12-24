@@ -161,10 +161,12 @@ const SectionHeader = ({ title, subtitle, icon: Icon, tone = 'red' }) => (
 
 const ChartTooltip = ({ active, payload, label, type }) => {
   if (!active || !payload?.length) return null;
+  const rows = payload.filter((entry) => entry.value !== null && entry.value !== undefined);
+  if (!rows.length) return null;
   return (
     <div className="bg-white px-3 py-2 rounded-xl shadow-lg border border-slate-100">
       <p className="text-[10px] font-bold text-slate-500 mb-1">{label}</p>
-      {payload.map((entry) => (
+      {rows.map((entry) => (
         <p key={entry.dataKey} className="text-xs font-semibold text-slate-600">
           <span className="inline-block w-2 h-2 rounded-full mr-1.5" style={{ background: entry.color }} />
           {entry.name}: <span className="font-extrabold text-slate-900">{formatByType(entry.value, type)}</span>
@@ -190,6 +192,22 @@ const TABLE_COLUMNS = [
   { key: 'listingsCreated', label: 'Listings', type: 'int' },
   { key: 'qcApproved', label: 'QC Approved', type: 'int' }
 ];
+
+const baselineMetric = (data, key) => {
+  const map = {
+    deliveredOrders: ['sales', 'deliveredOrders'],
+    deliveredRevenue: ['sales', 'deliveredRevenue'],
+    ordersPlaced: ['sales', 'ordersPlaced'],
+    leadsCreated: ['bd', 'leadsCreated'],
+    converted: ['bd', 'converted'],
+    activities: ['bd', 'activities'],
+    listingsCreated: ['operations', 'listingsCreated'],
+    qcApproved: ['operations', 'qcApproved']
+  };
+  const [domain, field] = map[key] || [];
+  if (!domain) return 0;
+  return Number(data.baselineData?.[domain]?.[field] || 0);
+};
 
 const totalForKey = (data, key, side) => {
   let total = 0;
@@ -317,9 +335,9 @@ const BdmAnalyticsPage = () => {
       day: row.date.slice(5),
       baseDate: row.baselineDate,
       revenueCurrent: row.current.deliveredRevenue,
-      revenueBaseline: row.baseline.deliveredRevenue,
+      revenueBaseline: row.baselineDate ? row.baseline.deliveredRevenue : null,
       leadsCurrent: row.current.leadsCreated,
-      leadsBaseline: row.baseline.leadsCreated
+      leadsBaseline: row.baselineDate ? row.baseline.leadsCreated : null
     }));
   }, [data]);
 
@@ -432,6 +450,9 @@ const BdmAnalyticsPage = () => {
                   className="px-3 py-2 text-xs font-semibold rounded-xl border border-slate-200 text-slate-700 focus:outline-none focus:border-red-400"
                 />
               </div>
+              {from && to && from <= to && (
+                <p className="text-[10px] font-semibold text-slate-400 pb-2">Baseline must be {daysBetween(from, to)} days</p>
+              )}
             </>
           )}
           <div className="min-w-[170px]">
@@ -452,7 +473,7 @@ const BdmAnalyticsPage = () => {
         {data && (
           <div className="flex flex-wrap items-center gap-x-4 gap-y-1 pt-1 border-t border-slate-50 text-[10px] font-semibold text-slate-400">
             <span className="flex items-center gap-1"><Calendar size={11} /> Current: {data.range.from} → {data.range.to} ({data.range.days}d) · {rangeLabel}</span>
-            <span>Baseline: {data.baseline.from} → {data.baseline.to} · {baseLabel}</span>
+            <span>Baseline: {data.baseline.from} → {data.baseline.to} ({data.baseline.days}d) · {baseLabel}</span>
             <span className="uppercase tracking-wider text-red-500">{data.baseline.mode.replace('_', ' ')}</span>
             {data.bd?.id !== 'all' && <span className="text-slate-500">Scope: {data.bd.name}</span>}
             {data.cached && <span className="text-emerald-600">Cached</span>}
@@ -596,7 +617,10 @@ const BdmAnalyticsPage = () => {
             <div className="px-5 py-4 border-b border-slate-50 flex flex-wrap items-center justify-between gap-2">
               <div>
                 <h3 className="text-sm font-extrabold text-slate-900">Date-by-Date Breakdown</h3>
-                <p className="text-[10px] font-semibold text-slate-400">Current day vs aligned baseline day</p>
+                <p className="text-[10px] font-semibold text-slate-400">
+                  Current day vs aligned baseline day
+                  Baseline has {data.baseline.days} days{data.baseline.days !== data.range.days ? ` vs current ${data.range.days} days; days are aligned by index` : ''}
+                </p>
               </div>
               <div className="flex items-center gap-3 text-[10px] font-bold text-slate-400">
                 <span className="flex items-center gap-1"><span className="w-2 h-2 rounded-full bg-red-600 inline-block" /> Current</span>
@@ -624,23 +648,30 @@ const BdmAnalyticsPage = () => {
                         <p className="text-[10px] font-semibold text-slate-400">{formatNepaliDate(`${row.date}T00:00:00+05:45`)}</p>
                       </td>
                       <td className="px-4 py-2.5">
-                        <p className="text-xs font-semibold text-slate-500">{row.baselineDate}</p>
+                        {row.baselineDate
+                          ? <p className="text-xs font-semibold text-slate-500">{row.baselineDate}</p>
+                          : <p className="text-xs font-semibold text-slate-300">—</p>}
                       </td>
                       {TABLE_COLUMNS.map((col) => {
+                        const hasBase = Boolean(row.baselineDate);
                         const currentValue = Number(row.current[col.key] || 0);
                         const baseValue = Number(row.baseline[col.key] || 0);
-                        const pct = pctChange(currentValue, baseValue);
+                        const pct = hasBase ? pctChange(currentValue, baseValue) : null;
                         const good = pct === null || !Number.isFinite(pct) ? true : pct >= 0;
                         return (
                           <td key={col.key} className="px-4 py-2.5 text-right">
                             <p className="text-xs font-extrabold text-slate-900">{formatByType(currentValue, col.type)}</p>
                             <p className="text-[10px] font-semibold text-slate-400">
-                              {formatByType(baseValue, col.type)}
-                              {baseValue > 0 && currentValue !== baseValue && (
-                                <span className={`ml-1 ${good ? 'text-emerald-500' : 'text-red-500'}`}>
-                                  {pct > 0 ? '+' : ''}{pct}%
-                                </span>
-                              )}
+                              {hasBase ? (
+                                <>
+                                  {formatByType(baseValue, col.type)}
+                                  {baseValue > 0 && currentValue !== baseValue && (
+                                    <span className={`ml-1 ${good ? 'text-emerald-500' : 'text-red-500'}`}>
+                                      {pct > 0 ? '+' : ''}{pct}%
+                                    </span>
+                                  )}
+                                </>
+                              ) : '—'}
                             </p>
                           </td>
                         );
@@ -654,7 +685,7 @@ const BdmAnalyticsPage = () => {
                     <td className="px-4 py-3 text-[10px] font-semibold text-slate-400">{data.range.days} days</td>
                     {TABLE_COLUMNS.map((col) => {
                       const currentTotal = totalForKey(data, col.key, 'current');
-                      const baseTotal = totalForKey(data, col.key, 'baseline');
+                      const baseTotal = baselineMetric(data, col.key);
                       return (
                         <td key={col.key} className="px-4 py-3 text-right">
                           <p className="text-xs font-extrabold text-slate-900">{formatByType(currentTotal, col.type)}</p>
