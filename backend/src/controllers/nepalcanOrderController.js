@@ -15,6 +15,7 @@ const {
   statusAt
 } = require('../utils/orderLifecycle');
 const { computeOrderTimings, summarizeTimings } = require('../utils/orderTiming');
+const { buildOperationTimeline } = require('../utils/operationTimeline');
 const { applyOrderChange, getOrderSummary, rebuildOrderStats } = require('../services/nepalcanOrderStatsService');
 
 const API_BASE = 'https://commerce.thecanbrand.com/api';
@@ -231,11 +232,13 @@ const statsCache = new Map();
 const analyticsCache = new Map();
 const monthlyCache = new Map();
 const dailyCache = new Map();
+const timingsCache = new Map();
 const invalidateNepalcanStatsCache = () => {
   statsCache.clear();
   analyticsCache.clear();
   monthlyCache.clear();
   dailyCache.clear();
+  timingsCache.clear();
 };
 exports.invalidateNepalcanCaches = invalidateNepalcanStatsCache;
 
@@ -359,14 +362,18 @@ exports.getNepalcanStats = async (req, res) => {
       },
       timingAverages: {
         pendingToConfirmed: { ...timingSummary.pendingToConfirmed, averageHours: roundHours(timingSummary.pendingToConfirmed.averageHours) },
+        confirmedToProcessing: { ...timingSummary.confirmedToProcessing, averageHours: roundHours(timingSummary.confirmedToProcessing.averageHours) },
+        processingToDelivered: { ...timingSummary.processingToDelivered, averageHours: roundHours(timingSummary.processingToDelivered.averageHours) },
         confirmedToDelivered: { ...timingSummary.confirmedToDelivered, averageHours: roundHours(timingSummary.confirmedToDelivered.averageHours) },
         pendingToDelivered: { ...timingSummary.pendingToDelivered, averageHours: roundHours(timingSummary.pendingToDelivered.averageHours) }
       },
       timingCoverage: {
         totalOrdersInWindow: allOrders.length,
         ordersWithConfirmed: timingsList.filter(item => item.hasConfirmed).length,
+        ordersWithProcessing: timingsList.filter(item => item.hasProcessing).length,
         deliveredOrders: withDelivered.length,
         deliveredMissingConfirmed,
+        deliveredMissingProcessing: withDelivered.filter(item => !item.hasProcessing).length,
         legacyMissingConfirmed: allOrders.length - timingsList.filter(item => item.hasConfirmed).length
       },
       ordersAnalyzed,
@@ -380,6 +387,73 @@ exports.getNepalcanStats = async (req, res) => {
   } catch (error) {
     console.error('Get stats error:', error);
     res.status(500).json({ message: 'Server error', error: error.message });
+  }
+};
+
+// Lifecycle timeline averages for a date range (orders placed in the range).
+// Supports Pending -> Confirmed -> Processing -> Delivered and reports sample
+// counts so legacy orders missing an event are visible instead of hidden.
+exports.getNepalcanTimings = async (req, res) => {
+  try {
+    const { startDate, endDate, vendor } = req.query;
+    const start = startDate ? parseQueryDate(startDate) : null;
+    const end = endDate ? parseQueryDate(endDate, true) : null;
+    if ((startDate && !start) || (endDate && !end)) {
+      return res.status(400).json({ message: 'startDate and endDate must be valid dates' });
+    }
+    if (start && end && start > end) {
+      return res.status(400).json({ message: 'startDate cannot be after endDate' });
+    }
+
+    const cacheKey = queryCacheKey(req);
+    const cached = cacheGet(timingsCache, cacheKey, cacheBypass(req));
+    if (cached) return res.json(cached);
+
+    const filter = {};
+    if (start || end) {
+      filter.createdAt = {};
+      if (start) filter.createdAt.$gte = start;
+      if (end) filter.createdAt.$lte = end;
+    }
+    if (vendor && String(vendor).trim()) {
+      filter.vendor = new RegExp(`^${escapeRegex(String(vendor).trim())}$`, 'i');
+    }
+
+    const rows = await NepalcanOrder.find(filter)
+      .select('createdAt confirmedAt processingAt shippedAt deliveredAt cancelledAt returnedAt statusHistory trackingData rawData.orderStatus rawData.status rawData.updatedAt rawData.updated_at orderStatus')
+      .lean();
+
+    const timingsList = rows.map(order => computeOrderTimings(order));
+    const summary = summarizeTimings(timingsList);
+    const roundHours = (value) => value == null ? null : Math.round(value * 100) / 100;
+    const withRoundedAverage = (span) => ({ ...span, averageHours: roundHours(span.averageHours) });
+    const delivered = timingsList.filter(item => item.deliveredAt);
+
+    const payload = {
+      range: { startDate: startDate || null, endDate: endDate || null },
+      totalOrders: rows.length,
+      timings: {
+        pendingToConfirmed: withRoundedAverage(summary.pendingToConfirmed),
+        confirmedToProcessing: withRoundedAverage(summary.confirmedToProcessing),
+        processingToDelivered: withRoundedAverage(summary.processingToDelivered),
+        confirmedToDelivered: withRoundedAverage(summary.confirmedToDelivered),
+        pendingToDelivered: withRoundedAverage(summary.pendingToDelivered)
+      },
+      coverage: {
+        totalOrders: rows.length,
+        ordersWithConfirmed: timingsList.filter(item => item.hasConfirmed).length,
+        ordersWithProcessing: timingsList.filter(item => item.hasProcessing).length,
+        deliveredOrders: delivered.length,
+        deliveredMissingConfirmed: delivered.filter(item => !item.hasConfirmed).length,
+        deliveredMissingProcessing: delivered.filter(item => !item.hasProcessing).length
+      }
+    };
+
+    cacheSet(timingsCache, cacheKey, payload);
+    res.json(payload);
+  } catch (error) {
+    console.error('Get Nepalcan timings error:', error);
+    res.status(500).json({ message: 'Failed to fetch timing data', error: error.message });
   }
 };
 
@@ -1294,14 +1368,18 @@ exports.getNepalcanAnalytics = async (req, res) => {
       orderTiming: {
         averages: {
           pendingToConfirmed: { ...globalTiming.pendingToConfirmed },
+          confirmedToProcessing: { ...globalTiming.confirmedToProcessing },
+          processingToDelivered: { ...globalTiming.processingToDelivered },
           confirmedToDelivered: { ...globalTiming.confirmedToDelivered },
           pendingToDelivered: { ...globalTiming.pendingToDelivered }
         },
         coverage: {
           totalOrders: lifecycleRows.length,
           ordersWithConfirmed: allTimings.filter(item => item.hasConfirmed).length,
+          ordersWithProcessing: allTimings.filter(item => item.hasProcessing).length,
           deliveredOrders: deliveredTimings.length,
-          deliveredMissingConfirmed: deliveredTimings.filter(item => !item.hasConfirmed).length
+          deliveredMissingConfirmed: deliveredTimings.filter(item => !item.hasConfirmed).length,
+          deliveredMissingProcessing: deliveredTimings.filter(item => !item.hasProcessing).length
         }
       },
       processingTimeDistribution: processingTimeDist,
@@ -1887,7 +1965,7 @@ exports.getFollowUpOperations = async (req, res) => {
       }];
     }
 
-    const selectFields = 'orderId orderStatus vendor customer totalAmount createdAt ncmOrderId ncmManualOrderId nclOrderId originBranch originBranchName destinationBranch destinationBranchName ncmOriginBranch ncmDestinationBranch cityCategory ncmRouteMismatch ncmRouteMismatchDetails ncmPortalStatus ncmPortalSyncedAt lastSyncedAt isRTV externalDeliveryEvent ncmWeight ourWeight ourWeightKg ncmWeightKg weightMismatch weightIssueResolved weightResolutionNote weightResolvedByName weightResolvedAt ncmPriceChangeLogs priceIssueResolved priceResolutionNote priceResolvedByName priceResolvedAt ncmIdChangeLogs';
+    const selectFields = 'orderId orderStatus vendor customer totalAmount createdAt ncmOrderId ncmManualOrderId nclOrderId originBranch originBranchName destinationBranch destinationBranchName ncmOriginBranch ncmDestinationBranch cityCategory ncmRouteMismatch ncmRouteMismatchDetails ncmPortalStatus ncmPortalSyncedAt lastSyncedAt isRTV externalDeliveryEvent ncmWeight ourWeight ourWeightKg ncmWeightKg weightMismatch weightIssueResolved weightResolutionNote weightResolvedByName weightResolvedAt ncmPriceChangeLogs priceIssueResolved priceResolutionNote priceResolvedByName priceResolvedAt ncmIdChangeLogs confirmedAt processingAt shippedAt deliveredAt statusHistory ncmStatusTimeline detailData.externalDeliveryStatus trackingData.processHistory trackingData.externalDeliveryStatus trackingData.deliveryDate';
 
     const weightOver2kgCountBase = {
       weightMismatch: true,
@@ -1931,10 +2009,24 @@ exports.getFollowUpOperations = async (req, res) => {
       cityCounts.all += row.count;
     }
 
+    // Derive the internal -> external operations split server-side and strip
+    // the raw timeline inputs so list payloads stay small.
+    const ordersWithTimeline = orders.map((order) => {
+      const operationTimeline = buildOperationTimeline(order);
+      const {
+        statusHistory,
+        ncmStatusTimeline,
+        detailData,
+        trackingData,
+        ...row
+      } = order;
+      return { ...row, operationTimeline };
+    });
+
     res.json({
       status: 'success',
       data: {
-        orders,
+        orders: ordersWithTimeline,
         cityCounts,
         tabCounts: {
           orders: ordersTabCount,

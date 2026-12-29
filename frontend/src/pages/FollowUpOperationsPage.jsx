@@ -1,7 +1,7 @@
 import { useEffect, useState } from 'react';
 import axios from 'axios';
 import { useSelector } from 'react-redux';
-import { AlertTriangle, Clock, Loader2, RefreshCw, Route, MapPin, Package, RotateCcw, Scale, ReceiptText, Plus, CheckCircle2, X, Trash2 } from 'lucide-react';
+import { AlertTriangle, Clock, Loader2, RefreshCw, Route, MapPin, Package, RotateCcw, Scale, ReceiptText, Plus, CheckCircle2, X, Trash2, Timer, Truck } from 'lucide-react';
 import { API_URL } from '../config/api';
 import { formatNepaliDateTime } from '../utils/nepaliDate';
 
@@ -57,10 +57,10 @@ const ageBadge = (days) => {
   return { label: `${days}d`, cls: 'bg-emerald-50 text-emerald-700 border-emerald-200' };
 };
 
-const Modal = ({ title, onClose, children }) => (
+const Modal = ({ title, onClose, children, wide }) => (
   <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/40 p-4" onClick={onClose}>
-    <div className="bg-white rounded-2xl shadow-xl w-full max-w-lg border border-slate-100" onClick={(e) => e.stopPropagation()}>
-      <div className="px-5 py-4 border-b border-slate-100 flex items-center justify-between">
+    <div className={`bg-white rounded-2xl shadow-xl w-full ${wide ? 'max-w-3xl' : 'max-w-lg'} max-h-[90vh] overflow-y-auto border border-slate-100`} onClick={(e) => e.stopPropagation()}>
+      <div className="px-5 py-4 border-b border-slate-100 flex items-center justify-between sticky top-0 bg-white z-10">
         <h3 className="text-sm font-bold text-slate-900">{title}</h3>
         <button onClick={onClose} className="p-1.5 rounded-lg hover:bg-slate-100 text-slate-400"><X size={16} /></button>
       </div>
@@ -68,6 +68,141 @@ const Modal = ({ title, onClose, children }) => (
     </div>
   </div>
 );
+
+const PHASE_META = {
+  internal: { label: 'Internal ops', modalTitle: 'Internal operations', cls: 'bg-amber-50 text-amber-700 border-amber-200' },
+  external: { label: 'External logistics', modalTitle: 'External logistics', cls: 'bg-blue-50 text-blue-700 border-blue-200' },
+  delivered: { label: 'Delivered', modalTitle: 'Delivered', cls: 'bg-emerald-50 text-emerald-700 border-emerald-200' }
+};
+
+const formatTimelineTime = (event) => {
+  if (!event) return '-';
+  if (event.timestamp) return formatNepaliDateTime(event.timestamp);
+  return event.rawAt || '-';
+};
+
+const formatDurationHours = (hours) => {
+  if (hours == null) return null;
+  if (hours < 1) return `${Math.max(1, Math.round(hours * 60))}m`;
+  if (hours < 24) return `${Math.round(hours * 10) / 10}h`;
+  const days = Math.floor(hours / 24);
+  const rem = Math.round((hours % 24) * 10) / 10;
+  return rem > 0 ? `${days}d ${rem}h` : `${days}d`;
+};
+
+const TimelineItems = ({ events, tone }) => {
+  const dot = tone === 'internal' ? 'bg-amber-500' : tone === 'external' ? 'bg-blue-500' : 'bg-emerald-500';
+  return (
+    <ol className="relative">
+      {events.map((event, i) => (
+        <li key={`${event.label}-${event.timestamp || i}`} className="relative pl-4">
+          <span className={`absolute left-0 top-1.5 w-2 h-2 rounded-full ${dot} ring-2 ring-white`} />
+          {i < events.length - 1 && <span className="absolute left-[3px] top-3.5 bottom-[-2px] w-0.5 bg-slate-200" />}
+          <div className="flex items-start justify-between gap-3 pb-3">
+            <span className="text-xs font-semibold text-slate-700">{event.label}</span>
+            <span className="text-[10px] text-slate-400 whitespace-nowrap">{formatTimelineTime(event)}</span>
+          </div>
+        </li>
+      ))}
+    </ol>
+  );
+};
+
+const OperationTimelineContent = ({ order }) => {
+  const timeline = order.operationTimeline || {
+    phase: 'internal',
+    handover: null,
+    waitingFor: 'Drop-off or pickup collection',
+    internal: [],
+    external: [],
+    internalHours: null,
+    externalHours: null,
+    hasNcmTimeline: false
+  };
+  const meta = PHASE_META[timeline.phase] || PHASE_META.internal;
+  const internalDuration = formatDurationHours(timeline.internalHours);
+  const externalDuration = formatDurationHours(timeline.externalHours);
+  const externalPending = timeline.phase === 'external' && timeline.external.length > 0;
+
+  return (
+    <div className="space-y-4">
+      <div className="flex flex-wrap items-center gap-2">
+        <span className={`inline-flex px-2 py-1 rounded-md text-[10px] font-bold border ${meta.cls}`}>{meta.label}</span>
+        {timeline.handover && (
+          <span className="inline-flex items-center gap-1 px-2 py-1 rounded-md text-[10px] font-bold border bg-slate-50 text-slate-600 border-slate-200">
+            <Truck size={11} /> Handover: {timeline.handover.label}
+          </span>
+        )}
+        {timeline.waitingFor && (
+          <span className="inline-flex px-2 py-1 rounded-md text-[10px] font-bold border bg-amber-50 text-amber-700 border-amber-200">
+            Waiting for {timeline.waitingFor.toLowerCase()}
+          </span>
+        )}
+      </div>
+
+      <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+        <div className="rounded-xl border border-amber-200 bg-amber-50/40 p-4">
+          <div className="flex items-center justify-between gap-2 mb-1">
+            <p className="text-[10px] font-extrabold uppercase tracking-widest text-amber-700">Internal Operations</p>
+            {internalDuration && (
+              <span className="text-[10px] font-bold text-amber-700 bg-amber-100 border border-amber-200 rounded-md px-1.5 py-0.5">
+                {internalDuration}{timeline.phase === 'internal' ? ' and counting' : ''}
+              </span>
+            )}
+          </div>
+          <p className="text-[10px] text-slate-400 mb-3">Order placed → processing → until drop-off / pickup collection</p>
+          <TimelineItems events={timeline.internal} tone="internal" />
+          {timeline.phase === 'internal' && (
+            <div className="mt-1 flex items-start gap-2 rounded-lg border border-dashed border-amber-300 bg-white/70 px-3 py-2">
+              <Clock size={12} className="text-amber-500 mt-0.5 shrink-0" />
+              <div>
+                <p className="text-xs font-bold text-amber-700">Waiting for {timeline.waitingFor || 'collection'}</p>
+                <p className="text-[10px] text-slate-500 mt-0.5">Parcel has not been handed to external logistics yet.</p>
+              </div>
+            </div>
+          )}
+        </div>
+
+        <div className="rounded-xl border border-blue-200 bg-blue-50/40 p-4">
+          <div className="flex items-center justify-between gap-2 mb-1">
+            <p className="text-[10px] font-extrabold uppercase tracking-widest text-blue-700">External Logistics</p>
+            {externalDuration && (
+              <span className="text-[10px] font-bold text-blue-700 bg-blue-100 border border-blue-200 rounded-md px-1.5 py-0.5">
+                {externalDuration}{timeline.phase === 'external' ? ' and counting' : ''}
+              </span>
+            )}
+          </div>
+          <p className="text-[10px] text-slate-400 mb-3">From collection (drop-off / pickup) through delivery</p>
+          {timeline.external.length > 0 ? (
+            <>
+              <TimelineItems events={timeline.external} tone={timeline.phase === 'delivered' ? 'delivered' : 'external'} />
+              {externalPending && (
+                <div className="mt-1 flex items-start gap-2 rounded-lg border border-dashed border-blue-300 bg-white/70 px-3 py-2">
+                  <Truck size={12} className="text-blue-500 mt-0.5 shrink-0" />
+                  <div>
+                    <p className="text-xs font-bold text-blue-700">In external logistics — not yet delivered</p>
+                    <p className="text-[10px] text-slate-500 mt-0.5">Latest status: {timeline.external[timeline.external.length - 1]?.label || '-'}</p>
+                  </div>
+                </div>
+              )}
+            </>
+          ) : (
+            <div className="flex items-start gap-2 rounded-lg border border-dashed border-slate-300 bg-white/70 px-3 py-3">
+              <Truck size={13} className="text-slate-400 mt-0.5 shrink-0" />
+              <div>
+                <p className="text-xs font-bold text-slate-600">Not started</p>
+                <p className="text-[10px] text-slate-500 mt-0.5">Parcel not yet collected by external logistics (drop-off / pickup).</p>
+                {!timeline.hasNcmTimeline && (
+                  <p className="text-[10px] text-slate-400 mt-1">NCM portal timeline not synced yet — showing internal lifecycle only.</p>
+                )}
+              </div>
+            </div>
+          )}
+        </div>
+      </div>
+    </div>
+  );
+};
 
 const FollowUpOperationsPage = () => {
   const token = localStorage.getItem('token');
@@ -95,6 +230,7 @@ const FollowUpOperationsPage = () => {
   const [idModal, setIdModal] = useState(null); // { order }
   const [idValue, setIdValue] = useState('');
   const [idSaving, setIdSaving] = useState(false);
+  const [timelineModal, setTimelineModal] = useState(null); // { order }
   const [resolveModal, setResolveModal] = useState(null); // { order, type }
   const [resolveNote, setResolveNote] = useState('');
   const [resolveSaving, setResolveSaving] = useState(false);
@@ -416,6 +552,17 @@ const FollowUpOperationsPage = () => {
                       <td className="px-4 py-3">
                         <span className={`inline-flex px-2 py-1 rounded-md text-[10px] font-bold border ${cityBadgeClass(o.cityCategory)}`}>{CITY_LABELS[o.cityCategory] || 'N/A City'}</span>
                         <div className="mt-1.5"><span className={`inline-flex px-2 py-1 rounded-md text-[10px] font-bold border ${statusBadge(o.orderStatus)}`}>{o.orderStatus || '-'}</span></div>
+                        {o.operationTimeline && (() => {
+                          const meta = PHASE_META[o.operationTimeline.phase] || PHASE_META.internal;
+                          return (
+                            <div className="mt-1.5">
+                              <span className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[9px] font-bold border ${meta.cls}`}>
+                                {o.operationTimeline.phase === 'internal' ? <Clock size={9} /> : <Truck size={9} />}
+                                {meta.label}
+                              </span>
+                            </div>
+                          );
+                        })()}
                         <div className="mt-1.5 text-[10px] text-slate-500">
                           <span className="font-semibold text-slate-400">NCM:</span>{' '}
                           <span className={`font-semibold ${o.ncmPortalStatus ? 'text-slate-700' : 'text-slate-400'}`}>{o.ncmPortalStatus || 'Not synced'}</span>
@@ -462,6 +609,9 @@ const FollowUpOperationsPage = () => {
                       )}
                       <td className="px-4 py-3">
                         <div className="flex flex-col gap-1.5">
+                          <button onClick={() => setTimelineModal(o)} className="inline-flex items-center justify-center gap-1 px-2.5 py-1.5 rounded-lg text-[10px] font-bold bg-slate-50 text-slate-700 border border-slate-200 hover:bg-slate-100">
+                            <Timer size={11} /> Timeline
+                          </button>
                           <button onClick={() => openIdModal(o)} className="inline-flex items-center justify-center gap-1 px-2.5 py-1.5 rounded-lg text-[10px] font-bold bg-indigo-50 text-indigo-700 border border-indigo-200 hover:bg-indigo-100">
                             <Plus size={11} /> {o.ncmManualOrderId ? 'Edit NCM ID' : 'Add NCM ID'}
                           </button>
@@ -500,6 +650,12 @@ const FollowUpOperationsPage = () => {
           </div>
         )}
       </div>
+
+      {timelineModal && (
+        <Modal title={`Operations Timeline — ${timelineModal.orderId}`} onClose={() => setTimelineModal(null)} wide>
+          <OperationTimelineContent order={timelineModal} />
+        </Modal>
+      )}
 
       {idModal && (
         <Modal title={`NCM Process ID — ${idModal.orderId}`} onClose={() => !idSaving && setIdModal(null)}>

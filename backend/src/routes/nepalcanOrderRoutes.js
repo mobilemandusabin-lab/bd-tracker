@@ -9,6 +9,7 @@ const {
   getSyncLogs,
   getOrderTracking,
   getNepalcanAnalytics,
+  getNepalcanTimings,
   getMonthlyData,
   getDailySalesData,
   getNepalcanOrderSummary,
@@ -59,6 +60,9 @@ router.post('/summary/rebuild', canManage, rebuildNepalcanOrderStats);
 
 // Get comprehensive analytics
 router.get('/analytics', canView, getNepalcanAnalytics);
+
+// Lifecycle timeline averages for a date range (Pending -> Confirmed -> Processing -> Delivered)
+router.get('/timings', canView, getNepalcanTimings);
 
 // Get monthly aggregated data
 router.get('/monthly', canView, getMonthlyData);

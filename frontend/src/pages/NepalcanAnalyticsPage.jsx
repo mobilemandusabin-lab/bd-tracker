@@ -323,6 +323,9 @@ const NepalcanAnalyticsPage = ({ embedded }) => {
   const [monthlyData, setMonthlyData] = useState([]);
   const [monthlyDateAudit, setMonthlyDateAudit] = useState(null);
   const [analyticsData, setAnalyticsData] = useState(null);
+  const [timingsData, setTimingsData] = useState(null);
+  const [timingsLoading, setTimingsLoading] = useState(false);
+  const [timingsError, setTimingsError] = useState(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState(null);
   const [selectedMonth, setSelectedMonth] = useState(null);
@@ -384,6 +387,29 @@ const NepalcanAnalyticsPage = ({ embedded }) => {
     fetchDaily({ start: s, end: e });
   };
 
+  const fetchTimings = async (month, signal) => {
+    if (!month) return;
+    const { start, end } = bsMonthAdRange(month.year, month.month - 1);
+    setTimingsLoading(true);
+    setTimingsError(null);
+    setTimingsData(null);
+    try {
+      const res = await axios.get(`${API_URL}/nepalcan-orders/timings`, {
+        params: { startDate: start, endDate: end },
+        headers: { Authorization: `Bearer ${token}` },
+        signal
+      });
+      if (signal?.aborted) return;
+      setTimingsData(res.data);
+    } catch (err) {
+      if (err.name === 'CanceledError' || err.code === 'ERR_CANCELED' || signal?.aborted) return;
+      setTimingsData(null);
+      setTimingsError(err.response?.data?.message || 'Failed to load timeline');
+    } finally {
+      if (!signal?.aborted) setTimingsLoading(false);
+    }
+  };
+
   const fetchData = async () => {
     setLoading(true);
     setError(null);
@@ -404,6 +430,8 @@ const NepalcanAnalyticsPage = ({ embedded }) => {
       if (months.length > 0 && !selectedMonth) {
         setSelectedMonth(months[0]);
         if (months.length > 1) setCompareWith(months[1]);
+      } else if (selectedMonth) {
+        fetchTimings(selectedMonth);
       }
     } catch (err) {
       setError(err.response?.data?.message || 'Failed to load data');
@@ -413,6 +441,13 @@ const NepalcanAnalyticsPage = ({ embedded }) => {
   };
 
   useEffect(() => { fetchData(); }, [token]);
+
+  useEffect(() => {
+    if (!selectedMonth) return;
+    const controller = new AbortController();
+    fetchTimings(selectedMonth, controller.signal);
+    return () => controller.abort();
+  }, [selectedMonth?.year, selectedMonth?.month, token]); // eslint-disable-line
 
   const current = selectedMonth;
   const compare = compareMode ? compareWith : null;
@@ -759,6 +794,59 @@ const NepalcanAnalyticsPage = ({ embedded }) => {
             trendLabel={compare ? `vs ${compare.returnedOrders} last period` : null}
             onClick={() => openDrilldown(`${monthLabel(current)} - Returns`, 'Orders credited on their return date', RotateCcw, { ...getMonthRange(current), status: 'Returned', dateBasis: 'returned' })} />
         </div>
+      )}
+
+      {/* ── Selected Month Lifecycle Timeline ──────────── */}
+      {activeTab === 'monthly' && current && (
+        <SectionCard title={`${monthLabel(current)} - Order Timeline (Avg)`} icon={Timer} badge="Orders placed in month">
+          {timingsLoading && !timingsData ? (
+            <div className="flex items-center justify-center py-8">
+              <div className="w-7 h-7 border-4 border-red-600 border-t-transparent rounded-full animate-spin" />
+            </div>
+          ) : timingsError ? (
+            <div className="flex items-center gap-2 text-xs font-bold text-red-600 bg-red-50 border border-red-100 rounded-xl px-3 py-2">
+              <AlertCircle size={14} /> {timingsError}
+            </div>
+          ) : timingsData ? (
+            <div>
+              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
+                {[
+                  { key: 'pendingToConfirmed', label: 'Pending → Confirmed', color: 'text-sky-600' },
+                  { key: 'confirmedToProcessing', label: 'Confirmed → Processing', color: 'text-blue-600' },
+                  { key: 'processingToDelivered', label: 'Processing → Delivered', color: 'text-emerald-600' },
+                  { key: 'pendingToDelivered', label: 'Total: Pending → Delivered', color: 'text-red-600', total: true }
+                ].map((step) => {
+                  const metric = timingsData.timings?.[step.key];
+                  const avg = metric?.averageHours;
+                  const samples = metric?.sampleSize || 0;
+                  return (
+                    <div key={step.key} className={`rounded-xl border p-4 ${step.total ? 'border-red-200 bg-red-50/50' : 'border-slate-100 bg-slate-50/60'}`}>
+                      <p className={`text-[10px] font-extrabold uppercase tracking-widest ${step.total ? 'text-red-600' : 'text-slate-400'}`}>{step.label}</p>
+                      <p className={`text-2xl font-extrabold mt-1 ${samples > 0 && avg != null ? step.color : 'text-slate-300'}`}>
+                        {samples > 0 && avg != null ? formatHours(avg) : '-'}
+                      </p>
+                      <p className="text-[10px] text-slate-400 mt-1">
+                        {samples > 0 ? `${samples} order${samples === 1 ? '' : 's'} in average` : 'No samples in this period'}
+                        {metric?.estimatedSampleSize > 0 ? ` · ${metric.estimatedSampleSize} estimated` : ''}
+                      </p>
+                    </div>
+                  );
+                })}
+              </div>
+              {timingsData.coverage && (timingsData.coverage.deliveredMissingConfirmed > 0 || timingsData.coverage.deliveredMissingProcessing > 0) && (
+                <p className="text-[11px] font-bold text-amber-700 bg-amber-50 border border-amber-200 rounded-xl px-3 py-2 mt-3">
+                  {timingsData.coverage.deliveredOrders} delivered order{timingsData.coverage.deliveredOrders === 1 ? '' : 's'} in this period
+                  {timingsData.coverage.deliveredMissingConfirmed > 0 ? ` · ${timingsData.coverage.deliveredMissingConfirmed} missing Confirmed` : ''}
+                  {timingsData.coverage.deliveredMissingProcessing > 0 ? ` · ${timingsData.coverage.deliveredMissingProcessing} missing Processing` : ''}
+                  {' '}— excluded from the affected step averages.
+                </p>
+              )}
+              <p className="text-[10px] text-slate-300 mt-3 text-center">
+                Averages use orders placed in {monthLabel(current)}. Each step uses the first recorded lifecycle event for its start and end.
+              </p>
+            </div>
+          ) : null}
+        </SectionCard>
       )}
 
       {activeTab === 'monthly' && current && (

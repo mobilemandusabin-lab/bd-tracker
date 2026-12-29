@@ -30,6 +30,24 @@ close(nonAdjacent.confirmedToDelivered?.hours, 5, 'Confirmed -> Delivered skips 
 close(nonAdjacent.pendingToDelivered?.hours, 10, 'Pending -> Delivered total');
 assert.strictEqual(nonAdjacent.pendingToConfirmed.accuracy, 'exact');
 
+// Full chain: Pending -> Confirmed -> Processing -> Delivered.
+const fullChain = computeOrderTimings({
+  orderStatus: 'Delivered',
+  statusHistory: [
+    { status: 'Pending', timestamp: '2026-11-01T00:00:00.000Z', accuracy: 'exact' },
+    { status: 'Confirmed', timestamp: '2026-11-01T02:00:00.000Z', accuracy: 'exact' },
+    { status: 'Processing', timestamp: '2026-11-01T05:00:00.000Z', accuracy: 'exact' },
+    { status: 'Delivered', timestamp: '2026-11-01T10:00:00.000Z', accuracy: 'exact' }
+  ]
+});
+assert.strictEqual(fullChain.hasProcessing, true);
+close(fullChain.pendingToConfirmed?.hours, 2, 'Pending -> Confirmed');
+close(fullChain.confirmedToProcessing?.hours, 3, 'Confirmed -> Processing');
+close(fullChain.processingToDelivered?.hours, 5, 'Processing -> Delivered');
+close(fullChain.pendingToDelivered?.hours, 10, 'full chain Pending -> Delivered');
+
+
+
 // Missing Pending falls back to createdAt.
 const noPending = computeOrderTimings({
   createdAt: '2026-11-01T00:00:00.000Z',
@@ -82,6 +100,8 @@ assert.strictEqual(missingConfirmed.hasConfirmed, false);
 assert.strictEqual(missingConfirmed.pendingToConfirmed, null);
 assert.strictEqual(missingConfirmed.confirmedToDelivered, null);
 close(missingConfirmed.pendingToDelivered?.hours, 10, 'legacy fulfillment still measured');
+assert.strictEqual(missingConfirmed.confirmedToProcessing, null);
+close(missingConfirmed.processingToDelivered?.hours, 8, 'Processing -> Delivered works without Confirmed');
 
 // rawData fallback recovers legacy Confirmed observations when no field/history exists.
 const rawFallback = computeOrderTimings({

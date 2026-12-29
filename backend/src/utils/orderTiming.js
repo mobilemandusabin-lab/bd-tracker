@@ -1,10 +1,10 @@
 // Shared order timing definitions used by stats, analytics, and order details.
 //
 // Lifecycle flow for reporting:
-//   Pending -> Confirmed -> Delivered
-// Transitions do not need to be adjacent in statusHistory. Orders without a
-// Confirmed event are excluded from Confirmed-based metrics (and surface in
-// sample counts) rather than silently relabeling Processing as Confirmed.
+//   Pending -> Confirmed -> Processing -> Delivered
+// Transitions do not need to be adjacent in statusHistory. Orders missing a
+// lifecycle event are excluded from that span's metric (and surface in sample
+// counts) rather than silently relabeling one state as another.
 const { statusEvent, validDate } = require('./orderLifecycle');
 
 const MAX_TIMING_HOURS = 720; // 30 days — matches the historical outlier cap
@@ -56,22 +56,30 @@ const computeOrderTimings = (order) => {
   if (!order) {
     return {
       pendingToConfirmed: null,
+      confirmedToProcessing: null,
+      processingToDelivered: null,
       confirmedToDelivered: null,
       pendingToDelivered: null,
-      hasConfirmed: false
+      hasConfirmed: false,
+      hasProcessing: false
     };
   }
   const pending = pendingStart(order);
   const confirmed = eventAt(order, 'Confirmed');
+  const processing = eventAt(order, 'Processing');
   const delivered = eventAt(order, 'Delivered');
 
   return {
     pendingToConfirmed: buildSpan(pending, confirmed),
+    confirmedToProcessing: buildSpan(confirmed, processing),
+    processingToDelivered: buildSpan(processing, delivered),
     confirmedToDelivered: buildSpan(confirmed, delivered),
     pendingToDelivered: buildSpan(pending, delivered),
     hasConfirmed: Boolean(confirmed.at),
+    hasProcessing: Boolean(processing.at),
     pendingAt: pending.at,
     confirmedAt: confirmed.at,
+    processingAt: processing.at,
     deliveredAt: delivered.at
   };
 };
@@ -92,6 +100,8 @@ const summarizeTimings = (timingsList = [], { maxHours = MAX_TIMING_HOURS } = {}
 
   return {
     pendingToConfirmed: average(timingsList.map(item => item.pendingToConfirmed).filter(accepted)),
+    confirmedToProcessing: average(timingsList.map(item => item.confirmedToProcessing).filter(accepted)),
+    processingToDelivered: average(timingsList.map(item => item.processingToDelivered).filter(accepted)),
     confirmedToDelivered: average(timingsList.map(item => item.confirmedToDelivered).filter(accepted)),
     pendingToDelivered: average(timingsList.map(item => item.pendingToDelivered).filter(accepted))
   };
