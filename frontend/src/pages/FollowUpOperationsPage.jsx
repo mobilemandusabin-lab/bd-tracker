@@ -4,6 +4,7 @@ import { useSelector } from 'react-redux';
 import { AlertTriangle, Clock, Loader2, RefreshCw, Route, MapPin, Package, RotateCcw, Scale, ReceiptText, Plus, CheckCircle2, X, Trash2, Timer, Truck } from 'lucide-react';
 import { API_URL } from '../config/api';
 import { formatNepaliDateTime } from '../utils/nepaliDate';
+import OperationTimingByCity from '../components/OperationTimingByCity';
 
 const CITY_TABS = [
   { key: 'all', label: 'All' },
@@ -421,6 +422,8 @@ const FollowUpOperationsPage = () => {
           </form>
         </div>
       </div>
+
+      <OperationTimingByCity token={token} />
 
       <div className="flex gap-2 p-1 bg-slate-100 rounded-2xl w-full sm:w-fit overflow-x-auto">
         {[
