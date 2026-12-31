@@ -37,12 +37,21 @@ const OperationAverage = ({ metric, color = 'text-slate-900' }) => {
 
 const formatRangeDate = (value) => (value ? formatNepaliDateShort(`${value}T00:00:00+05:45`) : '');
 
+const CITY_TAB_ACTIVE = {
+  all: 'bg-red-600 text-white border-red-600',
+  same_city: 'bg-emerald-600 text-white border-emerald-600',
+  major_city: 'bg-blue-600 text-white border-blue-600',
+  third_tier_city: 'bg-amber-500 text-white border-amber-500',
+  na: 'bg-slate-700 text-white border-slate-700'
+};
+
 export default function OperationTimingByCity({ token }) {
   const [data, setData] = useState(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState(null);
   const [startDate, setStartDate] = useState('');
   const [endDate, setEndDate] = useState('');
+  const [selectedCity, setSelectedCity] = useState('all');
   const todayStr = adInputStr(new Date());
 
   const fetchTimings = async (start = startDate, end = endDate) => {
@@ -70,6 +79,10 @@ export default function OperationTimingByCity({ token }) {
   const rangeLabel = range.startDate || range.endDate
     ? `${range.startDate ? formatRangeDate(range.startDate) : 'Start'} → ${range.endDate ? formatRangeDate(range.endDate) : 'Today'}`
     : 'All time';
+  const activeSummary = selectedCity === 'all' ? data?.all : data?.byCityCategory?.[selectedCity];
+  const visibleCityRows = selectedCity === 'all'
+    ? OPERATION_CITY_ROWS
+    : OPERATION_CITY_ROWS.filter((row) => row.key === selectedCity);
 
   return (
     <div className="bg-white rounded-2xl border border-slate-100 shadow-sm p-4 sm:p-5">
@@ -79,7 +92,29 @@ export default function OperationTimingByCity({ token }) {
           <h3 className="text-[13px] font-extrabold text-slate-900">Average Operation Timeline by City</h3>
           <span className="px-2 py-0.5 rounded-full text-[9px] font-bold bg-red-50 text-red-600">{rangeLabel}</span>
         </div>
-        <span className="text-[10px] text-slate-400 hidden sm:block">Internal = Pending → Drop-off/Pickup created · External = Collected → Delivered</span>
+        <span className="text-[10px] text-slate-400 hidden sm:block">Internal = Pending → Drop-off/Pickup created · Gap = Created → Collected · External = Collected → Delivered</span>
+      </div>
+
+      <div className="flex gap-2 p-1 bg-slate-100 rounded-2xl w-full sm:w-fit overflow-x-auto mb-4">
+        {[{ key: 'all', label: 'All' }, ...OPERATION_CITY_ROWS].map((tab) => {
+          const count = tab.key === 'all'
+            ? (data?.totalOrders || 0)
+            : (data?.byCityCategory?.[tab.key]?.coverage?.orders || 0);
+          const active = selectedCity === tab.key;
+          return (
+            <button
+              key={tab.key}
+              type="button"
+              onClick={() => setSelectedCity(tab.key)}
+              className={`px-3.5 py-2 rounded-xl text-xs font-bold border transition-all flex items-center gap-1.5 shrink-0 ${
+                active ? CITY_TAB_ACTIVE[tab.key] : 'bg-white text-slate-600 border-slate-200 hover:bg-slate-50'
+              }`}
+            >
+              {tab.label}
+              <span className={`px-1.5 py-0.5 rounded-md text-[10px] ${active ? 'bg-white/20 text-white' : 'bg-slate-100 text-slate-500'}`}>{count}</span>
+            </button>
+          );
+        })}
       </div>
 
       <div className="flex flex-wrap items-end gap-2 mb-4">
@@ -138,13 +173,13 @@ export default function OperationTimingByCity({ token }) {
           <div className="grid grid-cols-2 lg:grid-cols-4 gap-3">
             {[
               { key: 'internal', label: 'Internal: Pending → Created', color: 'text-amber-600', cls: 'border-amber-200 bg-amber-50/40' },
-              { key: 'awaitingCollection', label: 'Awaiting Collection: Created → Collected', color: 'text-slate-700', cls: 'border-slate-200 bg-slate-50/60' },
+              { key: 'awaitingCollection', label: 'Gap: Created → Collected', color: 'text-slate-700', cls: 'border-slate-200 bg-slate-50/60' },
               { key: 'external', label: 'External: Collected → Delivered', color: 'text-blue-600', cls: 'border-blue-200 bg-blue-50/40' },
               { key: 'total', label: 'Total: Pending → Delivered', color: 'text-emerald-600', cls: 'border-emerald-200 bg-emerald-50/40' }
             ].map((item) => (
               <div key={item.key} className={`rounded-xl border p-3.5 ${item.cls}`}>
                 <p className="text-[9px] font-extrabold uppercase tracking-widest text-slate-400 mb-1.5">{item.label}</p>
-                <OperationAverage metric={data.all?.[item.key]} color={item.color} />
+                <OperationAverage metric={activeSummary?.[item.key]} color={item.color} />
               </div>
             ))}
           </div>
@@ -155,14 +190,14 @@ export default function OperationTimingByCity({ token }) {
                 <tr className="border-b border-slate-100">
                   <th className="px-4 py-3 text-left text-[10px] font-bold text-slate-400 uppercase tracking-widest">City Category</th>
                   <th className="px-4 py-3 text-left text-[10px] font-bold text-slate-400 uppercase tracking-widest">Internal<br />Pending → Created</th>
-                  <th className="px-4 py-3 text-left text-[10px] font-bold text-slate-400 uppercase tracking-widest">Awaiting Collection<br />Created → Collected</th>
+                  <th className="px-4 py-3 text-left text-[10px] font-bold text-slate-400 uppercase tracking-widest">Gap<br />Created → Collected</th>
                   <th className="px-4 py-3 text-left text-[10px] font-bold text-slate-400 uppercase tracking-widest">External<br />Collected → Delivered</th>
                   <th className="px-4 py-3 text-left text-[10px] font-bold text-slate-400 uppercase tracking-widest">Total<br />Pending → Delivered</th>
                   <th className="px-4 py-3 text-right text-[10px] font-bold text-slate-400 uppercase tracking-widest">Orders</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-50">
-                {OPERATION_CITY_ROWS.map((row) => {
+                {visibleCityRows.map((row) => {
                   const summary = data.byCityCategory?.[row.key];
                   if (!summary) return null;
                   return (
