@@ -11,8 +11,8 @@ const categoryFromGroupName = (name) => {
   const n = normalizeName(name);
   if (!n) return null;
   if (n.includes('same city') || n.includes('inside valley')) return 'same_city';
-  if (n.includes('major city') && (n.includes('to major') || n.includes('major cities'))) return 'major_city';
   if (n.includes('except major') || n.includes('third tier')) return 'third_tier_city';
+  if (n.includes('to major') || n.includes('major cities') || n.includes('major city')) return 'major_city';
   return null;
 };
 
