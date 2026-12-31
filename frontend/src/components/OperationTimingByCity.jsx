@@ -37,6 +37,33 @@ const OperationAverage = ({ metric, color = 'text-slate-900' }) => {
 
 const formatRangeDate = (value) => (value ? formatNepaliDateShort(`${value}T00:00:00+05:45`) : '');
 
+// Client-side cache so remounting the card (tab switches / page navigation)
+// paints instantly and only revalidates in the background after the TTL.
+const FRONTEND_CACHE_TTL_MS = 5 * 60 * 1000;
+const timingCache = new Map();
+const timingCacheKey = (start, end) => `${start || ''}|${end || ''}`;
+const readTimingCache = (key) => {
+  const memory = timingCache.get(key);
+  if (memory) return memory;
+  try {
+    const raw = window.sessionStorage.getItem(`operation-timings:v1:${key}`);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw);
+    if (parsed?.data) {
+      timingCache.set(key, parsed);
+      return parsed;
+    }
+  } catch (_) {}
+  return null;
+};
+const writeTimingCache = (key, data) => {
+  const entry = { at: Date.now(), data };
+  timingCache.set(key, entry);
+  try {
+    window.sessionStorage.setItem(`operation-timings:v1:${key}`, JSON.stringify(entry));
+  } catch (_) {}
+};
+
 const CITY_TAB_ACTIVE = {
   all: 'bg-red-600 text-white border-red-600',
   same_city: 'bg-emerald-600 text-white border-emerald-600',
@@ -55,7 +82,16 @@ export default function OperationTimingByCity({ token }) {
   const todayStr = adInputStr(new Date());
 
   const fetchTimings = async (start = startDate, end = endDate) => {
-    setLoading(true);
+    const cacheKey = timingCacheKey(start, end);
+    const cached = readTimingCache(cacheKey);
+    if (cached) setData(cached.data);
+    if (cached && (Date.now() - cached.at) < FRONTEND_CACHE_TTL_MS) {
+      setError(null);
+      setLoading(false);
+      return;
+    }
+
+    setLoading(!cached);
     setError(null);
     try {
       const params = {};
@@ -66,8 +102,9 @@ export default function OperationTimingByCity({ token }) {
         headers: { Authorization: `Bearer ${token}` }
       });
       setData(res.data);
+      writeTimingCache(cacheKey, res.data);
     } catch (err) {
-      setError(err.response?.data?.message || 'Failed to load operation timings');
+      if (!cached) setError(err.response?.data?.message || 'Failed to load operation timings');
     } finally {
       setLoading(false);
     }

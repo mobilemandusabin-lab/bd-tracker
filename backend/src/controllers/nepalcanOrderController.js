@@ -1,5 +1,6 @@
 const NepalcanOrder = require('../models/NepalcanOrder');
 const NepalcanSyncLog = require('../models/NepalcanSyncLog');
+const NepalcanOperationTimingSnapshot = require('../models/NepalcanOperationTimingSnapshot');
 const Lead = require('../models/Lead');
 const axios = require('axios');
 const {
@@ -463,6 +464,80 @@ exports.getNepalcanTimings = async (req, res) => {
 // Optional startDate/endDate filter by order-placed date; empty = all time.
 const OPERATION_CITY_KEYS = ['same_city', 'major_city', 'third_tier_city', 'na'];
 const normalizeOperationCityKey = (value) => (OPERATION_CITY_KEYS.includes(value) ? value : 'na');
+const OPERATION_TIMINGS_CACHE_TTL_MS = 30 * 60 * 1000;
+const operationTimingsInFlight = new Map();
+
+const buildOperationTimingsFilter = ({ start, end, vendor }) => {
+  const filter = {};
+  if (start || end) {
+    filter.createdAt = {};
+    if (start) filter.createdAt.$gte = start;
+    if (end) filter.createdAt.$lte = end;
+  }
+  if (vendor && String(vendor).trim()) {
+    filter.vendor = new RegExp(`^${escapeRegex(String(vendor).trim())}$`, 'i');
+  }
+  return filter;
+};
+
+const getMemoryOperationTimingCache = (key, bypass = false) => {
+  if (bypass) return null;
+  const hit = operationTimingsCache.get(key);
+  if (!hit) return null;
+  if (Date.now() - hit.at >= OPERATION_TIMINGS_CACHE_TTL_MS) return null;
+  return hit.value;
+};
+
+const setMemoryOperationTimingCache = (key, value) => {
+  if (operationTimingsCache.size >= 100) operationTimingsCache.delete(operationTimingsCache.keys().next().value);
+  operationTimingsCache.set(key, { at: Date.now(), value });
+};
+
+const buildOperationTimingSnapshotData = async (filter, startDate, endDate) => {
+  const rows = await NepalcanOrder.find(filter)
+    .select('createdAt confirmedAt processingAt shippedAt deliveredAt cancelledAt returnedAt statusHistory trackingData rawData.orderStatus rawData.status rawData.updatedAt rawData.updated_at ncmStatusTimeline cityCategory orderStatus')
+    .lean();
+
+  const timingsList = rows.map(order => computeOperationTimings(order));
+  const buckets = Object.fromEntries(OPERATION_CITY_KEYS.map(key => [key, []]));
+  rows.forEach((order, index) => {
+    buckets[normalizeOperationCityKey(order.cityCategory)].push(timingsList[index]);
+  });
+
+  const byCityCategory = {};
+  for (const key of OPERATION_CITY_KEYS) {
+    byCityCategory[key] = summarizeOperationTimings(buckets[key]);
+  }
+
+  return {
+    range: { startDate: startDate || null, endDate: endDate || null },
+    totalOrders: rows.length,
+    all: summarizeOperationTimings(timingsList),
+    byCityCategory
+  };
+};
+
+const computeAndSaveOperationTimings = async (cacheKey, filter, startDate, endDate) => {
+  if (operationTimingsInFlight.has(cacheKey)) return operationTimingsInFlight.get(cacheKey);
+  const promise = (async () => {
+    const startedAt = Date.now();
+    const data = await buildOperationTimingSnapshotData(filter, startDate, endDate);
+    const durationMs = Date.now() - startedAt;
+    await NepalcanOperationTimingSnapshot.findByIdAndUpdate(
+      cacheKey,
+      { _id: cacheKey, data, generatedAt: new Date(), durationMs },
+      { upsert: true }
+    );
+    setMemoryOperationTimingCache(cacheKey, data);
+    return data;
+  })();
+  operationTimingsInFlight.set(cacheKey, promise);
+  try {
+    return await promise;
+  } finally {
+    operationTimingsInFlight.delete(cacheKey);
+  }
+};
 
 exports.getNepalcanOperationTimings = async (req, res) => {
   try {
@@ -476,44 +551,46 @@ exports.getNepalcanOperationTimings = async (req, res) => {
       return res.status(400).json({ message: 'startDate cannot be after endDate' });
     }
 
-    const cacheKey = queryCacheKey(req);
-    const cached = cacheGet(operationTimingsCache, cacheKey, cacheBypass(req));
-    if (cached) return res.json(cached);
-
-    const filter = {};
-    if (start || end) {
-      filter.createdAt = {};
-      if (start) filter.createdAt.$gte = start;
-      if (end) filter.createdAt.$lte = end;
-    }
-    if (vendor && String(vendor).trim()) {
-      filter.vendor = new RegExp(`^${escapeRegex(String(vendor).trim())}$`, 'i');
-    }
-
-    const rows = await NepalcanOrder.find(filter)
-      .select('createdAt confirmedAt processingAt shippedAt deliveredAt cancelledAt returnedAt statusHistory trackingData rawData.orderStatus rawData.status rawData.updatedAt rawData.updated_at ncmStatusTimeline cityCategory orderStatus')
-      .lean();
-
-    const timingsList = rows.map(order => computeOperationTimings(order));
-    const buckets = Object.fromEntries(OPERATION_CITY_KEYS.map(key => [key, []]));
-    rows.forEach((order, index) => {
-      buckets[normalizeOperationCityKey(order.cityCategory)].push(timingsList[index]);
+    const cleanVendor = vendor && String(vendor).trim() ? String(vendor).trim() : null;
+    const cacheKey = JSON.stringify({
+      startDate: startDate || null,
+      endDate: endDate || null,
+      vendor: cleanVendor
     });
+    const filter = buildOperationTimingsFilter({ start, end, vendor: cleanVendor });
+    const bypass = cacheBypass(req);
 
-    const byCityCategory = {};
-    for (const key of OPERATION_CITY_KEYS) {
-      byCityCategory[key] = summarizeOperationTimings(buckets[key]);
+    const memoryCached = getMemoryOperationTimingCache(cacheKey, bypass);
+    if (memoryCached) return res.json({ ...memoryCached, cached: true, stale: false });
+
+    if (!bypass) {
+      const snapshot = await NepalcanOperationTimingSnapshot.findById(cacheKey).lean();
+      if (snapshot?.data) {
+        const generatedAt = snapshot.generatedAt ? new Date(snapshot.generatedAt) : null;
+        const fresh = generatedAt && (Date.now() - generatedAt.getTime() < OPERATION_TIMINGS_CACHE_TTL_MS);
+        setMemoryOperationTimingCache(cacheKey, snapshot.data);
+        if (!fresh) {
+          // Serve cached data immediately and refresh in the background.
+          computeAndSaveOperationTimings(cacheKey, filter, startDate, endDate)
+            .catch(err => console.error('[Operation Timings] Background refresh failed:', err.message));
+        }
+        return res.json({
+          ...snapshot.data,
+          generatedAt: snapshot.generatedAt,
+          cached: true,
+          stale: !fresh
+        });
+      }
     }
 
-    const payload = {
-      range: { startDate: startDate || null, endDate: endDate || null },
-      totalOrders: rows.length,
-      all: summarizeOperationTimings(timingsList),
-      byCityCategory
-    };
-
-    cacheSet(operationTimingsCache, cacheKey, payload);
-    res.json(payload);
+    const data = await computeAndSaveOperationTimings(cacheKey, filter, startDate, endDate);
+    const snapshot = await NepalcanOperationTimingSnapshot.findById(cacheKey).lean();
+    res.json({
+      ...data,
+      generatedAt: snapshot?.generatedAt || new Date(),
+      cached: false,
+      stale: false
+    });
   } catch (error) {
     console.error('Get Nepalcan operation timings error:', error);
     res.status(500).json({ message: 'Failed to fetch operation timing data', error: error.message });
