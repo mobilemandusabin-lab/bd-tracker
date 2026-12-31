@@ -13,6 +13,7 @@
 // "Nov. 26, 2026, 12:10 p.m." and arrive newest-first, so they are parsed to
 // real instants (NPT) and sorted oldest-first for rendering.
 const { statusEvent, validDate } = require('./orderLifecycle');
+const { MAX_TIMING_HOURS } = require('./orderTiming');
 
 const NPT_OFFSET_MS = 5.75 * 3600000; // UTC+05:45
 const MONTHS = {
@@ -77,6 +78,20 @@ const isDeliveredLabel = (label) => {
   if (!text) return false;
   if (text.includes('return') || text.includes('rto')) return false;
   return text === 'delivered' || text === 'delivery completed' || text.includes('order delivered');
+};
+
+// Internal operation ends when external logistics pickup/drop-off request is
+// created. Bare "Order Created" belongs to the commerce order lifecycle, not
+// the handover request, so it is intentionally excluded here.
+const isHandoverCreatedLabel = (label) => {
+  const text = normLabel(label);
+  if (!text) return false;
+  if (handoverType(label)) return false;
+  const mentionsHandover = text.includes('drop off') || text.includes('dropoff') ||
+    text.includes('pickup') || text.includes('pick up');
+  if (!mentionsHandover) return false;
+  if (text.includes('order created')) return true;
+  return text.includes('created') && !text.includes('collected') && !text.includes('complete');
 };
 
 const clampHours = (start, end) => {
@@ -227,9 +242,112 @@ const buildOperationTimeline = (order = {}, now = new Date()) => {
   };
 };
 
+const operationSpan = (start, end) => {
+  if (!start?.at || !end?.at) return null;
+  const diffMs = end.at.getTime() - start.at.getTime();
+  if (Number.isNaN(diffMs) || diffMs < 0) return null;
+  const exact = start.accuracy === 'exact' && end.accuracy === 'exact';
+  return {
+    hours: diffMs / 3600000,
+    startAt: start.at,
+    endAt: end.at,
+    accuracy: exact ? 'exact' : 'estimated'
+  };
+};
+
+// Completed operation spans for analytics:
+//   internal           = order placed -> pickup/drop-off order created
+//   awaitingCollection = pickup/drop-off order created -> collected
+//   external           = collected -> delivered
+//   total              = order placed -> delivered
+// Provider timelines (NCM portal + logistics API history) are preferred over
+// lifecycle fields so portal delivery timestamps are not replaced by sync time.
+const computeOperationTimings = (order = {}) => {
+  const missing = { at: null, source: 'missing', accuracy: 'unknown' };
+  if (!order) {
+    return {
+      placedAt: missing, createdOrderAt: missing, collectedAt: missing, deliveredAt: missing,
+      internal: null, awaitingCollection: null, external: null, total: null,
+      hasCreated: false, hasCollected: false, hasDelivered: false, hasNcmTimeline: false
+    };
+  }
+
+  const pending = statusEvent(order, 'Pending');
+  const createdAt = validDate(order?.createdAt);
+  const placed = createdAt
+    ? { at: createdAt, source: 'created_at', accuracy: 'exact' }
+    : (pending.at ? { at: pending.at, source: pending.source, accuracy: pending.accuracy === 'exact' ? 'exact' : 'estimated' } : missing);
+
+  const portalTimeline = Array.isArray(order?.ncmStatusTimeline) ? [...order.ncmStatusTimeline].reverse() : [];
+  const trackingHistory = Array.isArray(order?.trackingData?.processHistory) ? order.trackingData.processHistory : [];
+  const toProviderEvents = (list, source) => list.map(raw => {
+    const label = raw?.status || raw?.label || raw?.process || raw?.event;
+    const date = parseNcmDate(raw?.at || raw?.date || raw?.timestamp || raw?.createdAt);
+    return date ? { label, at: date, source, accuracy: 'exact' } : null;
+  }).filter(Boolean);
+  const providerEvents = [
+    ...toProviderEvents(portalTimeline, 'ncm_portal'),
+    ...toProviderEvents(trackingHistory, 'logistics_api')
+  ].sort((a, b) => a.at - b.at);
+
+  const createdOrderEvent = providerEvents.find(e => isHandoverCreatedLabel(e.label)) || missing;
+  const collectedEvent = providerEvents.find(e => handoverType(e.label)) || missing;
+  const providerDelivered = providerEvents.find(e => isDeliveredLabel(e.label));
+  const deliveredLifecycle = statusEvent(order, 'Delivered');
+  const lifecycleDeliveredAt = validDate(deliveredLifecycle.at);
+  const delivered = providerDelivered || (lifecycleDeliveredAt
+    ? { at: lifecycleDeliveredAt, source: deliveredLifecycle.source, accuracy: deliveredLifecycle.accuracy === 'exact' ? 'exact' : 'estimated' }
+    : missing);
+
+  return {
+    placedAt: placed,
+    createdOrderAt: createdOrderEvent,
+    collectedAt: collectedEvent,
+    deliveredAt: delivered,
+    internal: operationSpan(placed, createdOrderEvent),
+    awaitingCollection: operationSpan(createdOrderEvent, collectedEvent),
+    external: operationSpan(collectedEvent, delivered),
+    total: operationSpan(placed, delivered),
+    hasCreated: Boolean(createdOrderEvent.at),
+    hasCollected: Boolean(collectedEvent.at),
+    hasDelivered: Boolean(delivered.at),
+    hasNcmTimeline: portalTimeline.length > 0
+  };
+};
+
+const summarizeOperationTimings = (timingsList = [], { maxHours = MAX_TIMING_HOURS } = {}) => {
+  const accepted = (span) => span && Number.isFinite(span.hours) &&
+    span.hours >= 0 && span.hours <= maxHours;
+  const average = (key) => {
+    const spans = timingsList.map(item => item?.[key]).filter(accepted);
+    if (!spans.length) return { averageHours: null, sampleSize: 0, estimatedSampleSize: 0 };
+    const total = spans.reduce((sum, span) => sum + span.hours, 0);
+    return {
+      averageHours: Math.round((total / spans.length) * 100) / 100,
+      sampleSize: spans.length,
+      estimatedSampleSize: spans.filter(span => span.accuracy !== 'exact').length
+    };
+  };
+  return {
+    internal: average('internal'),
+    awaitingCollection: average('awaitingCollection'),
+    external: average('external'),
+    total: average('total'),
+    coverage: {
+      orders: timingsList.length,
+      withCreated: timingsList.filter(item => item?.hasCreated).length,
+      withCollected: timingsList.filter(item => item?.hasCollected).length,
+      deliveredOrders: timingsList.filter(item => item?.hasDelivered).length
+    }
+  };
+};
+
 module.exports = {
   buildOperationTimeline,
+  computeOperationTimings,
+  summarizeOperationTimings,
   parseNcmDate,
   handoverType,
-  isPreHandoverLabel
+  isPreHandoverLabel,
+  isHandoverCreatedLabel
 };

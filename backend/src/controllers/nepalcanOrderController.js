@@ -15,7 +15,7 @@ const {
   statusAt
 } = require('../utils/orderLifecycle');
 const { computeOrderTimings, summarizeTimings } = require('../utils/orderTiming');
-const { buildOperationTimeline } = require('../utils/operationTimeline');
+const { buildOperationTimeline, computeOperationTimings, summarizeOperationTimings } = require('../utils/operationTimeline');
 const { applyOrderChange, getOrderSummary, rebuildOrderStats } = require('../services/nepalcanOrderStatsService');
 
 const API_BASE = 'https://commerce.thecanbrand.com/api';
@@ -233,12 +233,14 @@ const analyticsCache = new Map();
 const monthlyCache = new Map();
 const dailyCache = new Map();
 const timingsCache = new Map();
+const operationTimingsCache = new Map();
 const invalidateNepalcanStatsCache = () => {
   statsCache.clear();
   analyticsCache.clear();
   monthlyCache.clear();
   dailyCache.clear();
   timingsCache.clear();
+  operationTimingsCache.clear();
 };
 exports.invalidateNepalcanCaches = invalidateNepalcanStatsCache;
 
@@ -454,6 +456,67 @@ exports.getNepalcanTimings = async (req, res) => {
   } catch (error) {
     console.error('Get Nepalcan timings error:', error);
     res.status(500).json({ message: 'Failed to fetch timing data', error: error.message });
+  }
+};
+
+// Completed internal / external operation averages by city category.
+// Optional startDate/endDate filter by order-placed date; empty = all time.
+const OPERATION_CITY_KEYS = ['same_city', 'major_city', 'third_tier_city', 'na'];
+const normalizeOperationCityKey = (value) => (OPERATION_CITY_KEYS.includes(value) ? value : 'na');
+
+exports.getNepalcanOperationTimings = async (req, res) => {
+  try {
+    const { startDate, endDate, vendor } = req.query;
+    const start = startDate ? parseQueryDate(startDate) : null;
+    const end = endDate ? parseQueryDate(endDate, true) : null;
+    if ((startDate && !start) || (endDate && !end)) {
+      return res.status(400).json({ message: 'startDate and endDate must be valid dates' });
+    }
+    if (start && end && start > end) {
+      return res.status(400).json({ message: 'startDate cannot be after endDate' });
+    }
+
+    const cacheKey = queryCacheKey(req);
+    const cached = cacheGet(operationTimingsCache, cacheKey, cacheBypass(req));
+    if (cached) return res.json(cached);
+
+    const filter = {};
+    if (start || end) {
+      filter.createdAt = {};
+      if (start) filter.createdAt.$gte = start;
+      if (end) filter.createdAt.$lte = end;
+    }
+    if (vendor && String(vendor).trim()) {
+      filter.vendor = new RegExp(`^${escapeRegex(String(vendor).trim())}$`, 'i');
+    }
+
+    const rows = await NepalcanOrder.find(filter)
+      .select('createdAt confirmedAt processingAt shippedAt deliveredAt cancelledAt returnedAt statusHistory trackingData rawData.orderStatus rawData.status rawData.updatedAt rawData.updated_at ncmStatusTimeline cityCategory orderStatus')
+      .lean();
+
+    const timingsList = rows.map(order => computeOperationTimings(order));
+    const buckets = Object.fromEntries(OPERATION_CITY_KEYS.map(key => [key, []]));
+    rows.forEach((order, index) => {
+      buckets[normalizeOperationCityKey(order.cityCategory)].push(timingsList[index]);
+    });
+
+    const byCityCategory = {};
+    for (const key of OPERATION_CITY_KEYS) {
+      byCityCategory[key] = summarizeOperationTimings(buckets[key]);
+    }
+
+    const payload = {
+      range: { startDate: startDate || null, endDate: endDate || null },
+      totalOrders: rows.length,
+      all: summarizeOperationTimings(timingsList),
+      byCityCategory
+    };
+
+    cacheSet(operationTimingsCache, cacheKey, payload);
+    res.json(payload);
+  } catch (error) {
+    console.error('Get Nepalcan operation timings error:', error);
+    res.status(500).json({ message: 'Failed to fetch operation timing data', error: error.message });
   }
 };
 

@@ -42,6 +42,28 @@ const formatHours = (hours) => {
   return remainingHours > 0 ? `${days}d ${remainingHours}h` : `${days}d`;
 };
 
+const OPERATION_CITY_ROWS = [
+  { key: 'same_city', label: 'Same City', badge: 'bg-emerald-50 text-emerald-700 border-emerald-200' },
+  { key: 'major_city', label: 'Major City', badge: 'bg-blue-50 text-blue-700 border-blue-200' },
+  { key: 'third_tier_city', label: 'Third Tier City', badge: 'bg-amber-50 text-amber-700 border-amber-200' },
+  { key: 'na', label: 'N/A City', badge: 'bg-slate-50 text-slate-600 border-slate-200' }
+];
+
+const OperationAverage = ({ metric, color = 'text-slate-900' }) => {
+  const hasSamples = (metric?.sampleSize || 0) > 0 && metric?.averageHours != null;
+  return (
+    <div>
+      <p className={`text-sm font-extrabold ${hasSamples ? color : 'text-slate-300'}`}>
+        {hasSamples ? formatHours(metric.averageHours) : '-'}
+      </p>
+      <p className="text-[10px] text-slate-400 mt-0.5">
+        {hasSamples ? `${metric.sampleSize} order${metric.sampleSize === 1 ? '' : 's'}` : 'No samples'}
+        {metric?.estimatedSampleSize > 0 ? ` · ${metric.estimatedSampleSize} est.` : ''}
+      </p>
+    </div>
+  );
+};
+
 // ─── Tooltips ───────────────────────────────────────────────────
 const RichTooltip = ({ active, payload, label }) => {
   if (!active || !payload?.length) return null;
@@ -326,6 +348,11 @@ const NepalcanAnalyticsPage = ({ embedded }) => {
   const [timingsData, setTimingsData] = useState(null);
   const [timingsLoading, setTimingsLoading] = useState(false);
   const [timingsError, setTimingsError] = useState(null);
+  const [opTimingsData, setOpTimingsData] = useState(null);
+  const [opTimingsLoading, setOpTimingsLoading] = useState(false);
+  const [opTimingsError, setOpTimingsError] = useState(null);
+  const [opStart, setOpStart] = useState('');
+  const [opEnd, setOpEnd] = useState('');
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState(null);
   const [selectedMonth, setSelectedMonth] = useState(null);
@@ -410,6 +437,25 @@ const NepalcanAnalyticsPage = ({ embedded }) => {
     }
   };
 
+  const fetchOperationTimings = async (start = opStart, end = opEnd) => {
+    setOpTimingsLoading(true);
+    setOpTimingsError(null);
+    try {
+      const params = {};
+      if (start) params.startDate = start;
+      if (end) params.endDate = end;
+      const res = await axios.get(`${API_URL}/nepalcan-orders/operation-timings`, {
+        params,
+        headers: { Authorization: `Bearer ${token}` }
+      });
+      setOpTimingsData(res.data);
+    } catch (err) {
+      setOpTimingsError(err.response?.data?.message || 'Failed to load operation timings');
+    } finally {
+      setOpTimingsLoading(false);
+    }
+  };
+
   const fetchData = async () => {
     setLoading(true);
     setError(null);
@@ -441,6 +487,8 @@ const NepalcanAnalyticsPage = ({ embedded }) => {
   };
 
   useEffect(() => { fetchData(); }, [token]);
+
+  useEffect(() => { fetchOperationTimings('', ''); }, [token]); // eslint-disable-line
 
   useEffect(() => {
     if (!selectedMonth) return;
@@ -843,6 +891,127 @@ const NepalcanAnalyticsPage = ({ embedded }) => {
               )}
               <p className="text-[10px] text-slate-300 mt-3 text-center">
                 Averages use orders placed in {monthLabel(current)}. Each step uses the first recorded lifecycle event for its start and end.
+              </p>
+            </div>
+          ) : null}
+        </SectionCard>
+      )}
+
+      {/* ── Internal vs External Operations by City (Avg) ── */}
+      {activeTab === 'monthly' && (
+        <SectionCard
+          title="Operations Timing by City (Avg)"
+          icon={Truck}
+          badge={opTimingsData?.range?.startDate || opTimingsData?.range?.endDate
+            ? `${opTimingsData.range.startDate ? formatDate(opTimingsData.range.startDate) : 'Start'} → ${opTimingsData.range.endDate ? formatDate(opTimingsData.range.endDate) : 'Today'}`
+            : 'All time'}
+        >
+          <div className="flex flex-wrap items-end gap-2 mb-4">
+            <div className="flex flex-col gap-0.5">
+              <label className="text-[9px] font-bold uppercase tracking-widest text-slate-400">From (placed)</label>
+              <input
+                type="date"
+                value={opStart}
+                max={opEnd || todayStr}
+                onChange={(e) => setOpStart(e.target.value)}
+                className="px-3 py-2 bg-slate-50 border border-slate-200 rounded-xl text-xs font-bold text-slate-700"
+              />
+              {opStart && <span className="text-[10px] font-bold text-red-600 px-1">{bsLabelForInput(opStart)}</span>}
+            </div>
+            <div className="flex flex-col gap-0.5">
+              <label className="text-[9px] font-bold uppercase tracking-widest text-slate-400">To (placed)</label>
+              <input
+                type="date"
+                value={opEnd}
+                min={opStart || undefined}
+                max={todayStr}
+                onChange={(e) => setOpEnd(e.target.value)}
+                className="px-3 py-2 bg-slate-50 border border-slate-200 rounded-xl text-xs font-bold text-slate-700"
+              />
+              {opEnd && <span className="text-[10px] font-bold text-red-600 px-1">{bsLabelForInput(opEnd)}</span>}
+            </div>
+            <button
+              type="button"
+              onClick={() => fetchOperationTimings(opStart, opEnd)}
+              disabled={opTimingsLoading}
+              className="px-4 py-2 bg-red-600 text-white text-xs font-bold rounded-xl hover:bg-red-700 transition-colors disabled:opacity-50"
+            >
+              {opTimingsLoading ? 'Loading…' : 'Apply'}
+            </button>
+            <button
+              type="button"
+              onClick={() => { setOpStart(''); setOpEnd(''); fetchOperationTimings('', ''); }}
+              disabled={opTimingsLoading || (!opStart && !opEnd)}
+              className="px-4 py-2 bg-white border border-slate-200 text-slate-600 text-xs font-bold rounded-xl hover:bg-slate-50 transition-colors disabled:opacity-40"
+            >
+              All Time
+            </button>
+            <p className="text-[10px] text-slate-400 ml-auto">Empty range = average across all orders till now · dates filter by order placed</p>
+          </div>
+
+          {opTimingsLoading && !opTimingsData ? (
+            <div className="flex items-center justify-center py-8">
+              <div className="w-7 h-7 border-4 border-red-600 border-t-transparent rounded-full animate-spin" />
+            </div>
+          ) : opTimingsError ? (
+            <div className="flex items-center gap-2 text-xs font-bold text-red-600 bg-red-50 border border-red-100 rounded-xl px-3 py-2">
+              <AlertCircle size={14} /> {opTimingsError}
+            </div>
+          ) : opTimingsData ? (
+            <div className="space-y-4">
+              <div className="grid grid-cols-2 lg:grid-cols-4 gap-3">
+                {[
+                  { key: 'internal', label: 'Internal: Pending → Created', color: 'text-amber-600', cls: 'border-amber-200 bg-amber-50/40' },
+                  { key: 'awaitingCollection', label: 'Awaiting Collection: Created → Collected', color: 'text-slate-700', cls: 'border-slate-200 bg-slate-50/60' },
+                  { key: 'external', label: 'External: Collected → Delivered', color: 'text-blue-600', cls: 'border-blue-200 bg-blue-50/40' },
+                  { key: 'total', label: 'Total: Pending → Delivered', color: 'text-emerald-600', cls: 'border-emerald-200 bg-emerald-50/40' }
+                ].map((item) => (
+                  <div key={item.key} className={`rounded-xl border p-3.5 ${item.cls}`}>
+                    <p className="text-[9px] font-extrabold uppercase tracking-widest text-slate-400 mb-1.5">{item.label}</p>
+                    <OperationAverage metric={opTimingsData.all?.[item.key]} color={item.color} />
+                  </div>
+                ))}
+              </div>
+
+              <div className="overflow-x-auto border border-slate-100 rounded-xl">
+                <table className="w-full min-w-[780px]">
+                  <thead className="bg-slate-50">
+                    <tr className="border-b border-slate-100">
+                      <th className="px-4 py-3 text-left text-[10px] font-bold text-slate-400 uppercase tracking-widest">City Category</th>
+                      <th className="px-4 py-3 text-left text-[10px] font-bold text-slate-400 uppercase tracking-widest">Internal<br />Pending → Created</th>
+                      <th className="px-4 py-3 text-left text-[10px] font-bold text-slate-400 uppercase tracking-widest">Awaiting Collection<br />Created → Collected</th>
+                      <th className="px-4 py-3 text-left text-[10px] font-bold text-slate-400 uppercase tracking-widest">External<br />Collected → Delivered</th>
+                      <th className="px-4 py-3 text-left text-[10px] font-bold text-slate-400 uppercase tracking-widest">Total<br />Pending → Delivered</th>
+                      <th className="px-4 py-3 text-right text-[10px] font-bold text-slate-400 uppercase tracking-widest">Orders</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-50">
+                    {OPERATION_CITY_ROWS.map((row) => {
+                      const summary = opTimingsData.byCityCategory?.[row.key];
+                      if (!summary) return null;
+                      return (
+                        <tr key={row.key} className="hover:bg-slate-50/40 transition-colors">
+                          <td className="px-4 py-3">
+                            <span className={`inline-flex px-2 py-1 rounded-md text-[10px] font-bold border ${row.badge}`}>{row.label}</span>
+                          </td>
+                          <td className="px-4 py-3"><OperationAverage metric={summary.internal} color="text-amber-700" /></td>
+                          <td className="px-4 py-3"><OperationAverage metric={summary.awaitingCollection} /></td>
+                          <td className="px-4 py-3"><OperationAverage metric={summary.external} color="text-blue-700" /></td>
+                          <td className="px-4 py-3"><OperationAverage metric={summary.total} color="text-emerald-700" /></td>
+                          <td className="px-4 py-3 text-right">
+                            <p className="text-xs font-extrabold text-slate-700">{summary.coverage?.orders || 0}</p>
+                            <p className="text-[9px] text-slate-400 mt-0.5">{summary.coverage?.deliveredOrders || 0} delivered</p>
+                          </td>
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
+              </div>
+
+              <p className="text-[10px] text-slate-400">
+                {opTimingsData.totalOrders || 0} orders placed in range · {opTimingsData.all?.coverage?.withCreated || 0} with pickup/drop-off created · {opTimingsData.all?.coverage?.withCollected || 0} collected · {opTimingsData.all?.coverage?.deliveredOrders || 0} delivered.
+                Averages include only completed spans with both timestamps (30-day outlier cap); orders missing a step are excluded from that average and shown in coverage.
               </p>
             </div>
           ) : null}

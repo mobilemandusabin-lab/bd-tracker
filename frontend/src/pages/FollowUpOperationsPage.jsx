@@ -590,12 +590,20 @@ const FollowUpOperationsPage = () => {
                         <td className="px-4 py-3 text-xs max-w-[320px]">
                           {Array.isArray(o.ncmPriceChangeLogs) && o.ncmPriceChangeLogs.length > 0 ? (
                             <div className="space-y-1">
-                              {o.ncmPriceChangeLogs.slice(0, 3).map((l, i) => (
-                                <div key={i} className="text-[10px] bg-slate-50 border border-slate-200 rounded p-1.5 text-slate-600">
-                                  {(l.logs || []).slice(0, 2).map((x, j) => <div key={j}>{x.field}: {x.old} → {x.new}</div>)}
-                                  {l.updatedAt && <div className="text-slate-400 mt-0.5">{l.updatedAt}</div>}
-                                </div>
-                              ))}
+                              {o.ncmPriceChangeLogs.slice(0, 3).map((l, i) => {
+                                const text = typeof l === 'string' ? l : (l?.text || '');
+                                const logs = Array.isArray(l?.logs) ? l.logs : [];
+                                return (
+                                  <div key={i} className="text-[10px] bg-slate-50 border border-slate-200 rounded p-1.5 text-slate-600 whitespace-pre-line break-words">
+                                    {text && <div>{text}</div>}
+                                    {logs.slice(0, 2).map((x, j) => <div key={j}>{x.field}: {x.old} → {x.new}</div>)}
+                                    {!text && logs.length === 0 && l != null && (
+                                      <div>{typeof l === 'object' ? JSON.stringify(l) : String(l)}</div>
+                                    )}
+                                    {l?.updatedAt && <div className="text-slate-400 mt-0.5">{l.updatedAt}</div>}
+                                  </div>
+                                );
+                              })}
                               {o.ncmPriceChangeLogs.length > 3 && <div className="text-[10px] text-slate-400">+{o.ncmPriceChangeLogs.length - 3} more</div>}
                             </div>
                           ) : <span className="text-slate-400">-</span>}

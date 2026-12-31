@@ -10,6 +10,7 @@ const {
   getOrderTracking,
   getNepalcanAnalytics,
   getNepalcanTimings,
+  getNepalcanOperationTimings,
   getMonthlyData,
   getDailySalesData,
   getNepalcanOrderSummary,
@@ -63,6 +64,9 @@ router.get('/analytics', canView, getNepalcanAnalytics);
 
 // Lifecycle timeline averages for a date range (Pending -> Confirmed -> Processing -> Delivered)
 router.get('/timings', canView, getNepalcanTimings);
+
+// Completed internal/external operation averages by city category (all-time when no dates)
+router.get('/operation-timings', canView, getNepalcanOperationTimings);
 
 // Get monthly aggregated data
 router.get('/monthly', canView, getMonthlyData);
